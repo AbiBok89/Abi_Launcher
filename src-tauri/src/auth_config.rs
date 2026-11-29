@@ -4,11 +4,16 @@ use std::path::Path;
 
 /// URL веб-портала (по умолчанию настроен на развёрнутый сервер; для локального теста замените на "http://localhost:3000"
 /// или переопределите в файле `<AppData>/AbiLauncher/auth_config.json`).
-pub const DEFAULT_SITE_URL: &str = "https://hm575903.webhm.cloud";
+pub const DEFAULT_SITE_URL: &str = "https://abiclub.of.by";
 
 /// URL эндпоинта Yggdrasil API (authlib-injector).
 /// Для локального теста замените на "http://localhost:3000/api/yggdrasil", для HTTPS-домена — "https://your-domain.ru/api/yggdrasil".
-pub const DEFAULT_YGGDRASIL_URL: &str = "https://hm575903.webhm.cloud/api/yggdrasil";
+pub const DEFAULT_YGGDRASIL_URL: &str = "https://abiclub.of.by/api/yggdrasil";
+
+fn is_legacy_auth_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("hm575903.webhm.cloud") || lower.contains("130.61.92.75:25607")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +39,13 @@ pub async fn load_auth_config(user_data_dir: &Path) -> AuthConfig {
         .flatten()
         .unwrap_or_default();
 
+    let mut migrated = false;
+    if is_legacy_auth_url(&cfg.site_url) || is_legacy_auth_url(&cfg.yggdrasil_url) {
+        cfg.site_url = DEFAULT_SITE_URL.to_string();
+        cfg.yggdrasil_url = DEFAULT_YGGDRASIL_URL.to_string();
+        migrated = true;
+    }
+
     if let Ok(env_site) = std::env::var("AUTH_SITE_URL") {
         let trimmed = env_site.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -54,7 +66,7 @@ pub async fn load_auth_config(user_data_dir: &Path) -> AuthConfig {
     cfg.site_url = cfg.site_url.trim_end_matches('/').to_string();
     cfg.yggdrasil_url = cfg.yggdrasil_url.trim_end_matches('/').to_string();
 
-    if !config_path.exists() {
+    if !config_path.exists() || migrated {
         let _ = write_json_atomic(&config_path, &cfg).await;
     }
 

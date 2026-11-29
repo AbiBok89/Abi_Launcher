@@ -208,6 +208,48 @@ fn launcher_updater_semver_and_assets() {
     assert_eq!(p.name, "AbiLauncher-0.2.0-win-x64-portable.exe");
     let inst = select_launcher_asset(&assets, "windows", "x86_64", InstallMode::Installer).unwrap();
     assert_eq!(inst.name, "AbiLauncher-0.2.0-win-x64.exe");
+
+    let standalone_assets = vec![GitHubReleaseAsset {
+        name: "AbiLauncher.exe".to_string(),
+        size: 8_500_000,
+        browser_download_url:
+            "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.4.1/AbiLauncher.exe"
+                .to_string(),
+        digest: None,
+    }];
+    let standalone_p =
+        select_launcher_asset(&standalone_assets, "windows", "x86_64", InstallMode::Portable)
+            .unwrap();
+    assert_eq!(standalone_p.name, "AbiLauncher.exe");
+}
+
+#[tokio::test]
+async fn auth_config_migrates_legacy_domain_to_abiclub() {
+    let dir = std::env::temp_dir().join(format!(
+        "abi-launcher-test-authcfg-{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+
+    let cfg_path = dir.join("auth_config.json");
+    let legacy = serde_json::json!({
+        "siteUrl": "https://hm575903.webhm.cloud",
+        "yggdrasilUrl": "https://hm575903.webhm.cloud/api/yggdrasil"
+    });
+    tokio::fs::write(&cfg_path, serde_json::to_vec_pretty(&legacy).unwrap())
+        .await
+        .unwrap();
+
+    let loaded = crate::auth_config::load_auth_config(&dir).await;
+    assert_eq!(loaded.site_url, "https://abiclub.of.by");
+    assert_eq!(loaded.yggdrasil_url, "https://abiclub.of.by/api/yggdrasil");
+
+    let persisted: crate::auth_config::AuthConfig =
+        serde_json::from_slice(&tokio::fs::read(&cfg_path).await.unwrap()).unwrap();
+    assert_eq!(persisted.site_url, "https://abiclub.of.by");
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
 }
 
 #[tokio::test]

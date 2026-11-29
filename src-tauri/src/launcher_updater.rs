@@ -156,7 +156,8 @@ pub fn select_launcher_asset(
             return find_by(&[
                 |n, arch| n.ends_with(".exe") && n.contains("portable") && (arch == "aarch64" && n.contains("arm64") || arch != "aarch64" && !n.contains("arm64")),
                 |n, _| n.ends_with(".exe") && n.contains("portable"),
-                |n, arch| n.ends_with(".exe") && (arch == "aarch64" && n.contains("arm64") || arch != "aarch64" && !n.contains("arm64")),
+                |n, _| n == "abilauncher.exe",
+                |n, arch| n.ends_with(".exe") && !n.contains("setup") && !n.contains("installer") && (arch == "aarch64" && n.contains("arm64") || arch != "aarch64" && !n.contains("arm64")),
                 |n, _| n.ends_with(".exe"),
             ]);
         }

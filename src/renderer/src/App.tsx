@@ -111,8 +111,8 @@ export function App() {
   const [addRepoOpen, setAddRepoOpen] = useState(false)
   const [authModalOpen, setAuthModalOpen] = useState(false)
   const [authConfig, setAuthConfig] = useState<AuthConfig>({
-    siteUrl: 'https://hm575903.webhm.cloud',
-    yggdrasilUrl: 'https://hm575903.webhm.cloud/api/yggdrasil'
+    siteUrl: 'https://abiclub.of.by',
+    yggdrasilUrl: 'https://abiclub.of.by/api/yggdrasil'
   })
   const [authSession, setAuthSession] = useState<AuthSession | null>(null)
   const [conflictModal, setConflictModal] = useState<{
