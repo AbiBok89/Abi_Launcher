@@ -221,6 +221,28 @@ fn launcher_updater_semver_and_assets() {
         select_launcher_asset(&standalone_assets, "windows", "x86_64", InstallMode::Portable)
             .unwrap();
     assert_eq!(standalone_p.name, "AbiLauncher.exe");
+
+    let linux_assets = vec![
+        GitHubReleaseAsset {
+            name: "AbiLauncher.exe".to_string(),
+            size: 6_900_000,
+            browser_download_url:
+                "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.4.3/AbiLauncher.exe"
+                    .to_string(),
+            digest: None,
+        },
+        GitHubReleaseAsset {
+            name: "AbiLauncher-linux-x86_64.AppImage".to_string(),
+            size: 85_000_000,
+            browser_download_url:
+                "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.4.3/AbiLauncher-linux-x86_64.AppImage"
+                    .to_string(),
+            digest: None,
+        },
+    ];
+    let linux_p =
+        select_launcher_asset(&linux_assets, "linux", "x86_64", InstallMode::Portable).unwrap();
+    assert_eq!(linux_p.name, "AbiLauncher-linux-x86_64.AppImage");
 }
 
 #[tokio::test]

@@ -109,7 +109,7 @@ pub fn default_settings(user_data_dir: &Path) -> Settings {
         auto_join_server: false,
         extra_jvm_args: String::new(),
         auto_check_launcher_updates: true,
-        resizable_window: false,
+        resizable_window: cfg!(target_os = "linux"),
         pack_overrides: HashMap::new(),
     }
 }

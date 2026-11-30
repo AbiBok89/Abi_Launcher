@@ -1,6 +1,6 @@
 [package]
 name = "abilauncher"
-version = "0.4.2"
+version = "0.4.3"
 description = "AbiLauncher — лаунчер Minecraft Java Edition для авторских сборок"
 authors = ["AbiBok89"]
 license = "MIT"

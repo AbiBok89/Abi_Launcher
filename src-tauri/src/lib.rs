@@ -151,7 +151,14 @@ pub fn run() {
                 let _ = app_for_upd.emit_to("main", "launcherUpdate:state", st);
             });
 
-            // Применяем настройку изменения размера окна при запуске
+            // Применяем настройку изменения размера окна при запуске (на Steam Deck / Linux сразу подгоняем под 1280x800)
+            #[cfg(target_os = "linux")]
+            if let Some(w) = app.get_webview_window("main") {
+                commands::apply_window_resizable(&w, true);
+                let _ = w.set_size(tauri::LogicalSize::new(1200.0_f64, 730.0_f64));
+                let _ = w.center();
+            }
+
             let svc_win = service.clone();
             let app_for_win = app.handle().clone();
             tauri::async_runtime::spawn(async move {

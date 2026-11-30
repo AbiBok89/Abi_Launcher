@@ -229,6 +229,15 @@ pub fn detect_install_mode(current_exe: Option<&Path>) -> (InstallMode, Option<P
             return (InstallMode::Portable, Some(exe.to_path_buf()));
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(appimage) = std::env::var("APPIMAGE") {
+            let p = PathBuf::from(appimage);
+            if p.is_file() {
+                return (InstallMode::Portable, Some(p));
+            }
+        }
+    }
     let _ = current_exe;
     (InstallMode::Manual, None)
 }
@@ -685,12 +694,89 @@ impl LauncherUpdater {
             ));
         }
 
-        if cfg!(not(windows)) {
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
             return Err(LauncherError::new(
                 ErrorCode::Unknown,
                 "Автоматическая установка недоступна",
                 "На вашей ОС откройте страницу релиза и запустите скачанный файл вручную.",
             ));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            match st.install_mode {
+                InstallMode::Portable => {
+                    let target_appimage = self.current_exe.as_ref().ok_or_else(|| {
+                        LauncherError::new(
+                            ErrorCode::Unknown,
+                            "Путь к текущему AppImage неизвестен",
+                            "Запустите AbiLauncher из файла .AppImage, чтобы автообновление смогло заменить его.",
+                        )
+                    })?;
+
+                    if let Ok(meta) = tokio::fs::metadata(&file).await {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(0o755);
+                        let _ = tokio::fs::set_permissions(&file, perms).await;
+                    }
+
+                    let updates_root = self.user_data_dir.join("updates");
+                    ensure_dir(&updates_root).await?;
+                    let script_path = updates_root.join("apply-appimage-update.sh");
+                    let script = [
+                        "#!/bin/sh",
+                        "WAIT_PID=\"$1\"",
+                        "SRC=\"$2\"",
+                        "DST=\"$3\"",
+                        "i=0",
+                        "while [ \"$i\" -lt 80 ]; do",
+                        "  kill -0 \"$WAIT_PID\" 2>/dev/null || break",
+                        "  sleep 0.3",
+                        "  i=$((i + 1))",
+                        "done",
+                        "sleep 0.4",
+                        "chmod +x \"$SRC\"",
+                        "mv -f \"$SRC\" \"$DST\"",
+                        "chmod +x \"$DST\"",
+                        "nohup \"$DST\" >/dev/null 2>&1 &",
+                    ]
+                    .join("\n");
+                    tokio::fs::write(&script_path, script.as_bytes()).await?;
+
+                    if let Ok(meta) = tokio::fs::metadata(&script_path).await {
+                        let mut perms = meta.permissions();
+                        perms.set_mode(0o755);
+                        let _ = tokio::fs::set_permissions(&script_path, perms).await;
+                    }
+
+                    std::process::Command::new("sh")
+                        .arg(&script_path)
+                        .arg(std::process::id().to_string())
+                        .arg(&file)
+                        .arg(target_appimage)
+                        .spawn()
+                        .map_err(|e| {
+                            LauncherError::new(
+                                ErrorCode::Unknown,
+                                "Не удалось запустить обновление AppImage",
+                                e.to_string(),
+                            )
+                        })?;
+                    (self.on_quit)();
+                    Ok(())
+                }
+                InstallMode::Installer | InstallMode::Manual => Err(LauncherError::new(
+                    ErrorCode::Unknown,
+                    "Автоустановка доступна только при запуске из AppImage",
+                    format!(
+                        "Файл обновления скачан: {}. Закройте лаунчер и запустите новый AppImage.",
+                        file.display()
+                    ),
+                )),
+            }
         }
 
         #[cfg(windows)]
@@ -845,7 +931,5 @@ impl LauncherUpdater {
                 )),
             }
         }
-        #[cfg(not(windows))]
-        Ok(())
     }
 }

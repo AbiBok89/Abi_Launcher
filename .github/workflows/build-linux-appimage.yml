@@ -1,0 +1,79 @@
+name: Build Linux AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release tag to attach AppImage (e.g. v0.4.3)"
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-22.04
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      NO_STRIP: "true"
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            squashfs-tools \
+            file
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install npm dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build AppImage
+        run: npx tauri build --bundles appimage
+
+      - name: Rename AppImage asset
+        run: |
+          APPIMAGE_FILE=$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name "*.AppImage" | head -n 1)
+          test -n "$APPIMAGE_FILE"
+          cp "$APPIMAGE_FILE" AbiLauncher-linux-x86_64.AppImage
+          ls -lh AbiLauncher-linux-x86_64.AppImage
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AbiLauncher-linux-x86_64-AppImage
+          path: AbiLauncher-linux-x86_64.AppImage
+
+      - name: Upload AppImage to GitHub Release
+        if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          gh release upload "$TAG" AbiLauncher-linux-x86_64.AppImage --clobber
