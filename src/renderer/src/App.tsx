@@ -97,10 +97,10 @@ function serverKey(host: string, port?: number): string {
   return `${host}:${port ?? 25565}`
 }
 
-function isAllowed20tpsHost(host?: string | null): boolean {
+function isAllowedServerHost(host?: string | null): boolean {
   if (!host) return false
   const clean = host.trim().replace(/\.+$/, '').toLowerCase()
-  return clean.endsWith('.20tps.ru') && clean.length > '.20tps.ru'.length
+  return clean.endsWith('.abiclub.of.by') && clean.length > '.abiclub.of.by'.length
 }
 
 export function App() {
@@ -195,7 +195,7 @@ export function App() {
           cur && res.packs.some((p) => p.key === cur) ? cur : res.packs[0].key
         )
         for (const p of res.packs) {
-          if (p.server && isAllowed20tpsHost(p.server.host)) {
+          if (p.server && isAllowedServerHost(p.server.host)) {
             void pingOneServer(p.server.host, p.server.port)
           }
         }
@@ -984,7 +984,7 @@ export function App() {
                     <span className="truncate">Все серверы</span>
                   </span>
                   <span className="font-mono-tabular text-[11px] text-slate-400 shrink-0">
-                    {packs.filter((p) => p.server && isAllowed20tpsHost(p.server.host)).length}
+                    {packs.filter((p) => p.server && isAllowedServerHost(p.server.host)).length}
                   </span>
                 </button>
 
@@ -993,8 +993,8 @@ export function App() {
                     type="button"
                     aria-label="Discord"
                     onClick={() => {
-                      void openUrl('https://discord.gg/s7uSGhvaky').catch(() => {
-                        window.open('https://discord.gg/s7uSGhvaky', '_blank', 'noopener,noreferrer')
+                      void openUrl('https://discord.gg/AmCY3MCvtw').catch(() => {
+                        window.open('https://discord.gg/AmCY3MCvtw', '_blank', 'noopener,noreferrer')
                       })
                     }}
                     className="w-8 h-8 shrink-0 rounded-lg border border-slate-200/80 dark:border-slate-800/90 bg-slate-100/70 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-[#5865F2]/50 hover:bg-[#5865F2]/12 hover:text-[#5865F2] dark:hover:text-[#7984F5] flex items-center justify-center transition-colors"
@@ -1502,7 +1502,7 @@ export function App() {
                                       <Server className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                                       <span>Сервер сборки</span>
                                     </h2>
-                                    {selected.server && isAllowed20tpsHost(selected.server.host) &&
+                                    {selected.server && isAllowedServerHost(selected.server.host) &&
                                       (() => {
                                         const sKey = serverKey(
                                           selected.server.host,
@@ -1526,7 +1526,7 @@ export function App() {
                                       })()}
                                   </div>
 
-                                  {selected.server && isAllowed20tpsHost(selected.server.host) ? (
+                                  {selected.server && isAllowedServerHost(selected.server.host) ? (
                                     (() => {
                                       const srv = selected.server
                                       const addr = formatServerAddress(srv.host, srv.port)

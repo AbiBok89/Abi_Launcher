@@ -42,10 +42,10 @@ function serverKey(host: string, port?: number): string {
   return `${host}:${port ?? 25565}`
 }
 
-function isAllowed20tpsHost(host?: string | null): boolean {
+function isAllowedServerHost(host?: string | null): boolean {
   if (!host) return false
   const clean = host.trim().replace(/\.+$/, '').toLowerCase()
-  return clean.endsWith('.20tps.ru') && clean.length > '.20tps.ru'.length
+  return clean.endsWith('.abiclub.of.by') && clean.length > '.abiclub.of.by'.length
 }
 
 const JVM_PRESETS: Array<{ label: string; args: string; title: string }> = [
@@ -93,7 +93,7 @@ export function AllServersView({
   onToast
 }: AllServersViewProps) {
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null)
-  const packsWithServers = packs.filter((p) => p.server && isAllowed20tpsHost(p.server.host))
+  const packsWithServers = packs.filter((p) => p.server && isAllowedServerHost(p.server.host))
 
   const handleCopy = (addr: string) => {
     navigator.clipboard?.writeText(addr).catch(() => undefined)

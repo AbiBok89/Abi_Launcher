@@ -7,13 +7,29 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub fn is_allowed_20tps_host(host: &str) -> bool {
+pub fn is_allowed_server_host(host: &str) -> bool {
     let clean = host.trim().trim_end_matches('.');
     let lower = clean.to_ascii_lowercase();
-    lower.ends_with(".20tps.ru") && lower.len() > ".20tps.ru".len()
+    lower.ends_with(".abiclub.of.by") && lower.len() > ".abiclub.of.by".len()
 }
 
-pub fn parse_server_address_20tps(name: &str, addr: &str) -> Option<ServerRef> {
+pub fn default_pack_server(pack_id: &str) -> Option<ServerRef> {
+    match pack_id.trim().to_ascii_lowercase().as_str() {
+        "tfg-modern" | "abi_tfg" | "abi-tfg" => Some(ServerRef {
+            name: "TerraFirmaGreg-Modern".to_string(),
+            host: "tfg.abiclub.of.by".to_string(),
+            port: None,
+        }),
+        "sky-greg" | "skygreg" => Some(ServerRef {
+            name: "SkyGreg".to_string(),
+            host: "any.abiclub.of.by".to_string(),
+            port: None,
+        }),
+        _ => None,
+    }
+}
+
+pub fn parse_allowed_server_address(name: &str, addr: &str) -> Option<ServerRef> {
     let raw = addr.trim();
     if raw.is_empty() || raw.len() > 260 {
         return None;
@@ -32,7 +48,7 @@ pub fn parse_server_address_20tps(name: &str, addr: &str) -> Option<ServerRef> {
     }
     let clean_host = host.trim().trim_end_matches('.');
     let host_re = Regex::new(r"^[A-Za-z0-9.-]{1,253}$").unwrap();
-    if !host_re.is_match(clean_host) || !is_allowed_20tps_host(clean_host) {
+    if !host_re.is_match(clean_host) || !is_allowed_server_host(clean_host) {
         return None;
     }
     let display_name = if name.trim().is_empty() {
@@ -146,7 +162,7 @@ impl<'a> NbtCursor<'a> {
     }
 }
 
-pub fn extract_20tps_server_from_servers_dat(raw_bytes: &[u8]) -> Option<ServerRef> {
+pub fn extract_allowed_server_from_servers_dat(raw_bytes: &[u8]) -> Option<ServerRef> {
     if raw_bytes.is_empty() || raw_bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
@@ -203,7 +219,7 @@ pub fn extract_20tps_server_from_servers_dat(raw_bytes: &[u8]) -> Option<ServerR
                         cur.skip_payload(ft, 1)?;
                     }
                 }
-                if let Some(matched) = parse_server_address_20tps(&srv_name, &srv_ip) {
+                if let Some(matched) = parse_allowed_server_address(&srv_name, &srv_ip) {
                     return Some(matched);
                 }
             }
@@ -383,8 +399,8 @@ pub async fn ping_minecraft_server(
     if clean_host.is_empty() || !host_re.is_match(clean_host) {
         return offline_status("Некорректный адрес сервера");
     }
-    if !is_allowed_20tps_host(clean_host) {
-        return offline_status("Проверка доступна только для серверов *.20tps.ru");
+    if !is_allowed_server_host(clean_host) {
+        return offline_status("Проверка доступна только для серверов *.abiclub.of.by");
     }
 
     let mut target_host = clean_host.to_string();

@@ -4,7 +4,9 @@ use crate::github::raw_url;
 use crate::http::{fetch_buffer, fetch_text, is_allowed_url, sha256_text, HostPolicy};
 use crate::log::AppLogger;
 use crate::paths::{check_relative_path, path_key, LAUNCHER_META_DIR};
-use crate::server_ping::{extract_20tps_server_from_servers_dat, is_allowed_20tps_host};
+use crate::server_ping::{
+    default_pack_server, extract_allowed_server_from_servers_dat, is_allowed_server_host,
+};
 use crate::types::{
     CatalogJson, CatalogResult, Loader, ManifestArchive, ManifestFile, ManifestFileSource,
     ManifestJson, NewsItemJson, NewsItemView, NewsJson, NewsResult, PackInfoJson, PackLoadError,
@@ -626,8 +628,10 @@ impl CatalogService {
                     let inst_dir = Path::new(&settings.install_dir)
                         .join("instances")
                         .join(&view.key);
-                    let local_srv = read_local_servers_dat_20tps(&inst_dir).await;
-                    view.server = local_srv.or_else(|| filter_server_20tps(view.server.take()));
+                    let local_srv = read_local_servers_dat_allowed(&inst_dir).await;
+                    view.server = local_srv
+                        .or_else(|| filter_allowed_server(view.server.take()))
+                        .or_else(|| default_pack_server(&view.id));
                     view.installed_version = installed.clone();
                     view.status = if installed.is_some() {
                         PackStatus::Ready
@@ -836,7 +840,7 @@ impl CatalogService {
         pack_info: &PackInfoJson,
         cancel: &CancelToken,
     ) -> Option<ServerRef> {
-        if let Some(local) = read_local_servers_dat_20tps(inst_dir).await {
+        if let Some(local) = read_local_servers_dat_allowed(inst_dir).await {
             return Some(local);
         }
 
@@ -857,7 +861,7 @@ impl CatalogService {
             .await
             {
                 Ok(bytes) => {
-                    if let Some(parsed) = extract_20tps_server_from_servers_dat(&bytes) {
+                    if let Some(parsed) = extract_allowed_server_from_servers_dat(&bytes) {
                         if let Some(parent) = cache_file.parent() {
                             let _ = ensure_dir(parent).await;
                         }
@@ -867,7 +871,7 @@ impl CatalogService {
                 }
                 Err(_) => {
                     if let Ok(cached_bytes) = tokio::fs::read(&cache_file).await {
-                        if let Some(parsed) = extract_20tps_server_from_servers_dat(&cached_bytes) {
+                        if let Some(parsed) = extract_allowed_server_from_servers_dat(&cached_bytes) {
                             return Some(parsed);
                         }
                     }
@@ -875,7 +879,8 @@ impl CatalogService {
             }
         }
 
-        filter_server_20tps(pack_info.server.clone())
+        filter_allowed_server(pack_info.server.clone())
+            .or_else(|| default_pack_server(&pack_info.id))
     }
 
     pub async fn fetch_pack_info(
@@ -1087,9 +1092,12 @@ fn legacy_to_pack_infos(index: LegacyLauncherIndex) -> AppResult<Vec<PackInfoJso
                 m.description.clone()
             }
         });
+        let pack_id = m.id;
+        let server = filter_allowed_server(parse_server_address(&m.name, m.server_address.as_deref()))
+            .or_else(|| default_pack_server(&pack_id));
         let info = PackInfoJson {
             schema_version: 1,
-            id: m.id,
+            id: pack_id,
             name: m.name.clone(),
             summary,
             description: m.description,
@@ -1100,7 +1108,7 @@ fn legacy_to_pack_infos(index: LegacyLauncherIndex) -> AppResult<Vec<PackInfoJso
             recommended_memory_mb: m.recommended_memory_mb,
             min_memory_mb: m.min_memory_mb,
             manifest_url: m.manifest_url,
-            server: filter_server_20tps(parse_server_address(&m.name, m.server_address.as_deref())),
+            server,
             news: "launcher-index.json".to_string(),
         };
         validate_pack_info(&info)?;
@@ -1155,9 +1163,10 @@ async fn scan_local_installed_packs(install_dir: &str) -> Vec<LoadedPackEntry> {
         }
         let inst_dir = instances_root.join(&pack_key);
         let mut info = meta.pack_info;
-        let resolved_srv = read_local_servers_dat_20tps(&inst_dir)
+        let resolved_srv = read_local_servers_dat_allowed(&inst_dir)
             .await
-            .or_else(|| filter_server_20tps(info.server.clone()));
+            .or_else(|| filter_allowed_server(info.server.clone()))
+            .or_else(|| default_pack_server(&info.id));
         info.server = resolved_srv.clone();
         let view = PackView {
             key: pack_key,
@@ -1192,10 +1201,10 @@ async fn scan_local_installed_packs(install_dir: &str) -> Vec<LoadedPackEntry> {
     out
 }
 
-pub fn filter_server_20tps(srv: Option<ServerRef>) -> Option<ServerRef> {
+pub fn filter_allowed_server(srv: Option<ServerRef>) -> Option<ServerRef> {
     srv.and_then(|mut s| {
         let host = s.host.trim().trim_end_matches('.').to_string();
-        if is_allowed_20tps_host(&host) {
+        if is_allowed_server_host(&host) {
             s.host = host;
             Some(s)
         } else {
@@ -1204,7 +1213,7 @@ pub fn filter_server_20tps(srv: Option<ServerRef>) -> Option<ServerRef> {
     })
 }
 
-pub async fn read_local_servers_dat_20tps(inst_dir: &Path) -> Option<ServerRef> {
+pub async fn read_local_servers_dat_allowed(inst_dir: &Path) -> Option<ServerRef> {
     let bytes = tokio::fs::read(inst_dir.join("servers.dat")).await.ok()?;
-    extract_20tps_server_from_servers_dat(&bytes)
+    extract_allowed_server_from_servers_dat(&bytes)
 }

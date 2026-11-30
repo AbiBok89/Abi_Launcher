@@ -586,20 +586,31 @@ fn push_nbt_string(out: &mut Vec<u8>, s: &str) {
 }
 
 #[tokio::test]
-async fn servers_dat_extracts_only_20tps_ru_and_ping_enforces_domain() {
+async fn servers_dat_extracts_only_abiclub_and_ping_enforces_domain() {
     use crate::server_ping::{
-        extract_20tps_server_from_servers_dat, is_allowed_20tps_host, ping_minecraft_server,
+        default_pack_server, extract_allowed_server_from_servers_dat, is_allowed_server_host,
+        ping_minecraft_server,
     };
 
-    assert!(is_allowed_20tps_host("slavka.20tps.ru"));
-    assert!(is_allowed_20tps_host("ABIBOK.20TPS.RU."));
-    assert!(!is_allowed_20tps_host("slavka.skuf.club"));
-    assert!(!is_allowed_20tps_host("20tps.ru"));
-    assert!(!is_allowed_20tps_host("fake20tps.ru"));
+    assert!(is_allowed_server_host("tfg.abiclub.of.by"));
+    assert!(is_allowed_server_host("ANY.ABICLUB.OF.BY."));
+    assert!(!is_allowed_server_host("abibok.20tps.ru"));
+    assert!(!is_allowed_server_host("slavka.skuf.club"));
+    assert!(!is_allowed_server_host("abiclub.of.by"));
+    assert!(!is_allowed_server_host("fakeabiclub.of.by"));
+
+    assert_eq!(
+        default_pack_server("tfg-modern").map(|s| s.host),
+        Some("tfg.abiclub.of.by".to_string())
+    );
+    assert_eq!(
+        default_pack_server("sky-greg").map(|s| s.host),
+        Some("any.abiclub.of.by".to_string())
+    );
 
     // Собираем валидный несжатый NBT servers.dat с двумя серверами:
-    // 1) Основа -> slavka.skuf.club (должен быть пропущен)
-    // 2) Прокси -> slavka.20tps.ru:25577 (должен быть выбран)
+    // 1) Старый домен -> abibok.20tps.ru (должен быть пропущен)
+    // 2) Новый прокси -> tfg.abiclub.of.by:25577 (должен быть выбран)
     let mut nbt = Vec::new();
     nbt.push(0x0a); // TAG_Compound root
     push_nbt_string(&mut nbt, "");
@@ -614,10 +625,10 @@ async fn servers_dat_extracts_only_20tps_ru_and_ping_enforces_domain() {
     nbt.push(0);
     nbt.push(0x08); // TAG_String ip
     push_nbt_string(&mut nbt, "ip");
-    push_nbt_string(&mut nbt, "slavka.skuf.club");
+    push_nbt_string(&mut nbt, "abibok.20tps.ru");
     nbt.push(0x08); // TAG_String name
     push_nbt_string(&mut nbt, "name");
-    push_nbt_string(&mut nbt, "Основа");
+    push_nbt_string(&mut nbt, "Старый");
     nbt.push(0x00);
 
     // Entry 2
@@ -626,7 +637,7 @@ async fn servers_dat_extracts_only_20tps_ru_and_ping_enforces_domain() {
     nbt.push(0);
     nbt.push(0x08); // TAG_String ip
     push_nbt_string(&mut nbt, "ip");
-    push_nbt_string(&mut nbt, "slavka.20tps.ru:25577");
+    push_nbt_string(&mut nbt, "tfg.abiclub.of.by:25577");
     nbt.push(0x08); // TAG_String name
     push_nbt_string(&mut nbt, "name");
     push_nbt_string(&mut nbt, "Прокси");
@@ -634,15 +645,15 @@ async fn servers_dat_extracts_only_20tps_ru_and_ping_enforces_domain() {
 
     nbt.push(0x00); // root end
 
-    let parsed = extract_20tps_server_from_servers_dat(&nbt).unwrap();
+    let parsed = extract_allowed_server_from_servers_dat(&nbt).unwrap();
     assert_eq!(parsed.name, "Прокси");
-    assert_eq!(parsed.host, "slavka.20tps.ru");
+    assert_eq!(parsed.host, "tfg.abiclub.of.by");
     assert_eq!(parsed.port, Some(25577));
 
-    // Пинг не-.20tps.ru хоста должен отклоняться сразу без сети
-    let blocked = ping_minecraft_server("slavka.skuf.club", None, 200).await;
+    // Пинг не-*.abiclub.of.by хоста должен отклоняться сразу без сети
+    let blocked = ping_minecraft_server("abibok.20tps.ru", None, 200).await;
     assert!(!blocked.online);
-    assert!(blocked.error.unwrap_or_default().contains("20tps.ru"));
+    assert!(blocked.error.unwrap_or_default().contains("abiclub.of.by"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use crate::auth_config::{load_auth_config, AuthConfig};
 use crate::catalog_service::{
-    filter_server_20tps, read_installed_pack_version, read_local_servers_dat_20tps,
+    filter_allowed_server, read_installed_pack_version, read_local_servers_dat_allowed,
     save_local_pack_meta, CatalogService, LoadedPackEntry, LocalPackMeta, PackSourceRef,
 };
 use crate::diagnostics::build_diagnostics_report;
@@ -16,7 +16,7 @@ use crate::pack_updater::{
     apply_pack_sync, plan_pack_sync, read_local_manifest, read_pack_state, SyncProgressUpdate,
 };
 use crate::paths::{check_relative_path, LAUNCHER_META_DIR};
-use crate::server_ping::ping_minecraft_server;
+use crate::server_ping::{default_pack_server, ping_minecraft_server};
 use crate::storage::{compute_default_memory_mb, total_system_memory_mb, ProfileStore, SettingsStore};
 use crate::types::{
     AppInfo, CatalogResult, ConflictChoice, CrashReportView, CustomRepo, GameEvent, JavaInfoView,
@@ -613,9 +613,10 @@ impl LauncherService {
                         )
                         .await?;
                         let mut latest_info = latest_info;
-                        let resolved_srv = read_local_servers_dat_20tps(&instance_dir)
+                        let resolved_srv = read_local_servers_dat_allowed(&instance_dir)
                             .await
-                            .or_else(|| filter_server_20tps(latest_info.server.clone()));
+                            .or_else(|| filter_allowed_server(latest_info.server.clone()))
+                            .or_else(|| default_pack_server(&latest_info.id));
                         latest_info.server = resolved_srv.clone();
 
                         let _ = save_local_pack_meta(
