@@ -1,4 +1,4 @@
-use crate::auth_config::{load_auth_config, AuthConfig};
+use crate::auth_config::{load_auth_config, AuthConfig, AuthEndpointResolver, AuthEndpointStatus};
 use crate::catalog_service::{
     filter_allowed_server, read_installed_pack_version, read_local_servers_dat_allowed,
     save_local_pack_meta, CatalogService, LoadedPackEntry, LocalPackMeta, PackSourceRef,
@@ -24,7 +24,9 @@ use crate::types::{
     PackContentView, PackInfoJson, PackStateEvent, PackStatus, PackView, PlayOptions, Profile,
     ProfilesState, ProgressEvent, ServerStatus, Settings, SettingsPatch, Stage,
 };
-use crate::yggdrasil_auth::{ensure_authlib_injector, AuthSession, YggdrasilAuthStore};
+use crate::yggdrasil_auth::{
+    ensure_authlib_injector, AuthSession, AuthState, AuthSwitchResult, YggdrasilAuthStore,
+};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +59,7 @@ pub struct LauncherService {
     settings_store: Arc<SettingsStore>,
     profile_store: Arc<ProfileStore>,
     auth_store: Arc<YggdrasilAuthStore>,
+    auth_resolver: Arc<AuthEndpointResolver>,
     catalog: Arc<Mutex<CatalogService>>,
     active_ops: Arc<StdMutex<HashMap<String, CancelToken>>>,
     running_packs: Arc<StdMutex<HashSet<String>>>,
@@ -72,7 +75,8 @@ impl LauncherService {
         Self {
             settings_store: Arc::new(SettingsStore::new(user_data_dir.clone())),
             profile_store: Arc::new(ProfileStore::new(user_data_dir.clone())),
-            auth_store: Arc::new(YggdrasilAuthStore::new(user_data_dir.clone(), http.clone())),
+            auth_store: Arc::new(YggdrasilAuthStore::new(user_data_dir.clone())),
+            auth_resolver: Arc::new(AuthEndpointResolver::new(http.clone(), log.clone())),
             catalog: Arc::new(Mutex::new(catalog)),
             user_data_dir,
             launcher_version,
@@ -239,23 +243,48 @@ impl LauncherService {
         load_auth_config(&self.user_data_dir).await
     }
 
+    pub async fn get_auth_endpoint_status(&self) -> AuthEndpointStatus {
+        let cfg = load_auth_config(&self.user_data_dir).await;
+        self.auth_resolver.current_status(&cfg).await
+    }
+
+    pub async fn probe_auth_endpoint(&self) -> AuthEndpointStatus {
+        let cfg = load_auth_config(&self.user_data_dir).await;
+        self.auth_resolver.resolve(&cfg, true).await.status
+    }
+
+    pub async fn get_auth_state(&self) -> AuthState {
+        self.auth_store.get_state().await
+    }
+
     pub async fn get_auth_session(&self) -> Option<AuthSession> {
         self.auth_store.get_session().await
     }
 
-    pub async fn auth_login(&self, login: &str, password: &str) -> AppResult<AuthSession> {
+    pub async fn auth_login(&self, login: &str, password: &str) -> AppResult<AuthState> {
         let cfg = load_auth_config(&self.user_data_dir).await;
-        self.auth_store.login(&cfg, login, password).await
+        self.auth_store.login(&self.auth_resolver, &cfg, login, password).await
     }
 
-    pub async fn auth_validate_or_refresh(&self) -> AppResult<Option<AuthSession>> {
+    pub async fn auth_validate_or_refresh(&self) -> AppResult<AuthState> {
         let cfg = load_auth_config(&self.user_data_dir).await;
-        self.auth_store.validate_or_refresh(&cfg).await
+        self.auth_store
+            .validate_or_refresh(&self.auth_resolver, &cfg)
+            .await
     }
 
-    pub async fn auth_logout(&self) -> AppResult<()> {
+    pub async fn auth_switch_account(&self, uuid: &str) -> AppResult<AuthSwitchResult> {
         let cfg = load_auth_config(&self.user_data_dir).await;
-        self.auth_store.logout(&cfg).await
+        self.auth_store
+            .switch_account(&self.auth_resolver, &cfg, uuid)
+            .await
+    }
+
+    pub async fn auth_logout(&self, uuid: Option<&str>) -> AppResult<AuthState> {
+        let cfg = load_auth_config(&self.user_data_dir).await;
+        self.auth_store
+            .logout(&self.auth_resolver, &cfg, uuid)
+            .await
     }
 
     pub async fn get_profiles(&self) -> AppResult<ProfilesState> {
@@ -905,12 +934,29 @@ impl LauncherService {
     pub async fn play_pack(&self, pack_key: &str, options: PlayOptions) -> AppResult<PackView> {
         let (cancel, _guard) = self.acquire_op(pack_key)?;
         let auth_cfg = load_auth_config(&self.user_data_dir).await;
-        let Some(session) = self.auth_store.validate_or_refresh(&auth_cfg).await? else {
+        let auth_state = self
+            .auth_store
+            .validate_or_refresh(&self.auth_resolver, &auth_cfg)
+            .await?;
+        let Some(session) = auth_state
+            .active_session()
+            .filter(|s| !s.expired)
+            .cloned()
+        else {
+            let expired = auth_state.active_session().is_some_and(|s| s.expired);
             return Err(
                 LauncherError::new(
                     ErrorCode::NoProfile,
-                    "Требуется вход в аккаунт",
-                    "Войдите под логином/email и паролем вашего аккаунта перед запуском игры.",
+                    if expired {
+                        "Сессия аккаунта истекла"
+                    } else {
+                        "Требуется вход в аккаунт"
+                    },
+                    if expired {
+                        "Войдите повторно с паролем выбранного аккаунта перед запуском игры."
+                    } else {
+                        "Войдите под логином/email и паролем вашего аккаунта перед запуском игры."
+                    },
                 )
                 .with_hint("Откройте окно входа в левой нижней панели."),
             );
@@ -979,10 +1025,11 @@ impl LauncherService {
             cancellable: false,
         });
 
+        let ep = self.auth_resolver.resolve(&auth_cfg, false).await;
         let agent_path = ensure_authlib_injector(
+            &ep,
             &self.http,
             &runtime.shared_dir,
-            &auth_cfg.site_url,
             &self.log,
             &cancel,
         )
@@ -991,7 +1038,7 @@ impl LauncherService {
         let yggdrasil_auth = Some(YggdrasilLaunchAuth {
             access_token: &session.access_token,
             authlib_injector_path: &agent_path,
-            yggdrasil_url: &auth_cfg.yggdrasil_url,
+            yggdrasil_url: &ep.status.active_yggdrasil_url,
         });
 
         let this = self.clone();

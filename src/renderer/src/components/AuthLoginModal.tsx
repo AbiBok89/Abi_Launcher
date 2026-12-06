@@ -1,18 +1,28 @@
-import { useState, type FormEvent } from 'react'
-import { ExternalLink, Loader2, LogIn, ShieldAlert, UserPlus, X } from 'lucide-react'
+import { useEffect, useState, type FormEvent } from 'react'
+import { ExternalLink, Info, Loader2, LogIn, ShieldAlert, UserPlus, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import type { AuthSession } from '@shared/types'
+import type { AuthEndpointStatus, AuthState } from '@shared/types'
 
 interface AuthLoginModalProps {
   open: boolean
+  mode: 'login' | 'add' | 'relogin'
+  initialLogin?: string
+  accountsCount: number
+  maxAccounts: number
+  endpointStatus: AuthEndpointStatus | null
   siteUrl: string
   onClose: () => void
-  onSuccess: (session: AuthSession) => void
+  onSuccess: (state: AuthState) => void
   onOpenSitePage: (pagePath: string) => void
 }
 
 export function AuthLoginModal({
   open,
+  mode,
+  initialLogin,
+  accountsCount,
+  maxAccounts,
+  endpointStatus,
   siteUrl,
   onClose,
   onSuccess,
@@ -22,6 +32,13 @@ export function AuthLoginModal({
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    setLogin(initialLogin?.trim() || '')
+    setPassword('')
+    setError(null)
+  }, [open, initialLogin, mode])
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -44,6 +61,18 @@ export function AuthLoginModal({
     }
   }
 
+  const title =
+    mode === 'add'
+      ? `Добавить аккаунт (${accountsCount}/${maxAccounts})`
+      : mode === 'relogin'
+        ? 'Повторный вход в аккаунт'
+        : 'Авторизация в AbiLauncher'
+
+  const isFallback = Boolean(endpointStatus && endpointStatus.mode !== 'domain')
+  const endpointSubtitle = isFallback
+    ? `Резервный IP: ${endpointStatus?.fallbackIp || '202.49.176.97'}`
+    : endpointStatus?.primarySiteUrl || siteUrl
+
   return (
     <AnimatePresence>
       {open && (
@@ -54,16 +83,20 @@ export function AuthLoginModal({
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.15 }}
             role="dialog"
-            aria-label="Вход в аккаунт"
+            aria-label={title}
             className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1724] shadow-2xl overflow-hidden"
           >
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <div>
-                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  Авторизация в AbiLauncher
-                </h2>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate max-w-[300px]">
-                  {siteUrl}
+                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">{title}</h2>
+                <p
+                  className={`text-[11px] font-mono truncate max-w-[320px] ${
+                    isFallback
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {endpointSubtitle}
                 </p>
               </div>
               <button
@@ -77,6 +110,13 @@ export function AuthLoginModal({
             </div>
 
             <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
+              {mode === 'relogin' && !error && (
+                <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                  <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                  <span>Срок действия сессии истёк — введите пароль заново.</span>
+                </div>
+              )}
+
               {error && (
                 <div className="p-3 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
                   <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
@@ -89,7 +129,7 @@ export function AuthLoginModal({
                   Никнейм или Email
                 </label>
                 <input
-                  autoFocus
+                  autoFocus={!initialLogin}
                   required
                   value={login}
                   onChange={(e) => setLogin(e.target.value)}
@@ -103,6 +143,7 @@ export function AuthLoginModal({
                   Пароль
                 </label>
                 <input
+                  autoFocus={Boolean(initialLogin)}
                   required
                   type="password"
                   value={password}
@@ -118,7 +159,7 @@ export function AuthLoginModal({
                 className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold disabled:opacity-50 transition-colors"
               >
                 {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
-                <span>Войти</span>
+                <span>{mode === 'add' ? 'Добавить и войти' : 'Войти'}</span>
               </button>
 
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">

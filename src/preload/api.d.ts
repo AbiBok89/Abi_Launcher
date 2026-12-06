@@ -1,7 +1,10 @@
 import type {
   AppInfo,
   AuthConfig,
+  AuthEndpointStatus,
   AuthSession,
+  AuthState,
+  AuthSwitchResult,
   CatalogResult,
   ConflictChoice,
   CrashReportView,
@@ -47,10 +50,14 @@ export interface AbiApi {
   selectProfile(id: string): Promise<Result<ProfilesState>>
 
   getAuthConfig(): Promise<Result<AuthConfig>>
+  getAuthState(): Promise<Result<AuthState>>
   getAuthSession(): Promise<Result<AuthSession | null>>
-  authLogin(login: string, password: string): Promise<Result<AuthSession>>
-  authValidateOrRefresh(): Promise<Result<AuthSession | null>>
-  authLogout(): Promise<Result<void>>
+  getAuthEndpointStatus(): Promise<Result<AuthEndpointStatus>>
+  probeAuthEndpoint(): Promise<Result<AuthEndpointStatus>>
+  authLogin(login: string, password: string): Promise<Result<AuthState>>
+  authValidateOrRefresh(): Promise<Result<AuthState>>
+  authSwitchAccount(uuid: string): Promise<Result<AuthSwitchResult>>
+  authLogout(uuid?: string): Promise<Result<AuthState>>
   authOpenSitePage(pagePath: string): Promise<Result<void>>
 
   loadCatalog(): Promise<Result<CatalogResult>>

@@ -748,3 +748,192 @@ fn yggdrasil_launch_args_prepend_javaagent_and_real_tokens() {
     let user_pos = args.iter().position(|a| a == "--username").unwrap();
     assert_eq!(args[user_pos + 1], "AbiBok");
 }
+
+#[tokio::test]
+async fn auth_config_effective_fallback_ip_rules() {
+    use crate::auth_config::{AuthConfig, DEFAULT_FALLBACK_IP};
+
+    let def = AuthConfig::default();
+    assert_eq!(
+        def.effective_fallback_ip().map(|ip| ip.to_string()),
+        Some(DEFAULT_FALLBACK_IP.to_string())
+    );
+
+    let local_cfg = AuthConfig {
+        site_url: "http://localhost:3000".to_string(),
+        yggdrasil_url: "http://localhost:3000/api/yggdrasil".to_string(),
+        fallback_ip: Some(DEFAULT_FALLBACK_IP.to_string()),
+    };
+    assert_eq!(local_cfg.effective_fallback_ip(), None);
+
+    let no_fb = AuthConfig {
+        site_url: "https://abiclub.of.by".to_string(),
+        yggdrasil_url: "https://abiclub.of.by/api/yggdrasil".to_string(),
+        fallback_ip: None,
+    };
+    assert_eq!(no_fb.effective_fallback_ip(), None);
+}
+
+#[tokio::test]
+async fn yggdrasil_multi_account_migration_limit_switch_and_logout() {
+    use crate::auth_config::{AuthConfig, AuthEndpointResolver};
+    use crate::log::AppLogger;
+    use crate::yggdrasil_auth::{AuthSession, YggdrasilAuthStore, MAX_SAVED_ACCOUNTS};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = std::env::temp_dir().join(format!(
+        "abi-launcher-test-multiauth-{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+
+    // 1. Проверяем миграцию auth_session.json -> auth_sessions.json
+    let legacy = AuthSession {
+        username: "LegacyUser".to_string(),
+        uuid: "11111111111111111111111111111111".to_string(),
+        access_token: "legacy-tok".to_string(),
+        client_token: "legacy-client".to_string(),
+        site_url: "http://127.0.0.1".to_string(),
+        yggdrasil_url: "http://127.0.0.1/api/yggdrasil".to_string(),
+        expired: false,
+    };
+    let legacy_path = dir.join("auth_session.json");
+    tokio::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap())
+        .await
+        .unwrap();
+
+    let store = YggdrasilAuthStore::new(dir.clone());
+    let migrated = store.get_state().await;
+    assert_eq!(migrated.accounts.len(), 1);
+    assert_eq!(migrated.accounts[0].username, "LegacyUser");
+    assert_eq!(
+        migrated.active_uuid.as_deref(),
+        Some("11111111111111111111111111111111")
+    );
+    assert!(dir.join("auth_sessions.json").exists());
+    assert!(!legacy_path.exists());
+
+    // 2. Поднимаем локальный mock Yggdrasil HTTP сервер для проверки login / switch / logout
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                let (status_line, content_type, resp_body) = if first_line.starts_with("GET /api/yggdrasil ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        "application/json",
+                        r#"{"signaturePublickey":"MOCK_KEY"}"#.to_string(),
+                    )
+                } else if first_line.contains("/authserver/authenticate") {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(body_str.trim_end_matches('\0')).unwrap_or_default();
+                    let uname = parsed["username"].as_str().unwrap_or("User");
+                    let ctok = parsed["clientToken"].as_str().unwrap_or("ctok");
+                    let uuid = match uname {
+                        "UserTwo" => "22222222222222222222222222222222",
+                        "UserThree" => "33333333333333333333333333333333",
+                        "UserFour" => "44444444444444444444444444444444",
+                        _ => "11111111111111111111111111111111",
+                    };
+                    (
+                        "HTTP/1.1 200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "accessToken": format!("tok-{uname}"),
+                            "clientToken": ctok,
+                            "selectedProfile": { "id": uuid, "name": uname }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("HTTP/1.1 204 No Content", "application/json", String::new())
+                };
+
+                let reply = if resp_body.is_empty() {
+                    format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else {
+                    format!(
+                        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    )
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = AuthConfig {
+        site_url: format!("http://{addr}"),
+        yggdrasil_url: format!("http://{addr}/api/yggdrasil"),
+        fallback_ip: None,
+    };
+    let test_client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    let resolver = AuthEndpointResolver::new(test_client, AppLogger::new());
+
+    // Добавляем 2-й и 3-й аккаунты
+    let s2 = store.login(&resolver, &cfg, "UserTwo", "pass").await.unwrap();
+    assert_eq!(s2.accounts.len(), 2);
+    assert_eq!(
+        s2.active_uuid.as_deref(),
+        Some("22222222222222222222222222222222")
+    );
+
+    let s3 = store.login(&resolver, &cfg, "UserThree", "pass").await.unwrap();
+    assert_eq!(s3.accounts.len(), MAX_SAVED_ACCOUNTS);
+    assert_eq!(
+        s3.active_uuid.as_deref(),
+        Some("33333333333333333333333333333333")
+    );
+
+    // Повторный вход в существующий аккаунт при 3/3 обновляет его на месте без ошибки лимита
+    let s_upd = store.login(&resolver, &cfg, "UserTwo", "pass").await.unwrap();
+    assert_eq!(s_upd.accounts.len(), MAX_SAVED_ACCOUNTS);
+    assert_eq!(
+        s_upd.active_uuid.as_deref(),
+        Some("22222222222222222222222222222222")
+    );
+
+    // Попытка добавить 4-й уникальный аккаунт должна вернуть ошибку
+    let err4 = store.login(&resolver, &cfg, "UserFour", "pass").await;
+    assert!(err4.is_err());
+
+    // Переключение на LegacyUser
+    let sw = store
+        .switch_account(&resolver, &cfg, "11111111111111111111111111111111")
+        .await
+        .unwrap();
+    assert!(!sw.needs_relogin);
+    assert_eq!(
+        sw.state.active_uuid.as_deref(),
+        Some("11111111111111111111111111111111")
+    );
+
+    // Удаление активного аккаунта должно автоматически переключить active_uuid на следующий оставшийся
+    let after_logout = store.logout(&resolver, &cfg, None).await.unwrap();
+    assert_eq!(after_logout.accounts.len(), 2);
+    assert_eq!(
+        after_logout.active_uuid.as_deref(),
+        Some("22222222222222222222222222222222")
+    );
+
+    srv_handle.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}

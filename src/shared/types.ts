@@ -309,6 +309,18 @@ export interface PackStateEvent {
 export interface AuthConfig {
   siteUrl: string
   yggdrasilUrl: string
+  fallbackIp?: string | null
+}
+
+export type AuthConnectionMode = 'domain' | 'direct-ip-tls' | 'direct-ip-http'
+
+export interface AuthEndpointStatus {
+  mode: AuthConnectionMode
+  activeSiteUrl: string
+  activeYggdrasilUrl: string
+  primarySiteUrl: string
+  fallbackIp: string | null
+  lastError: string | null
 }
 
 export interface AuthSession {
@@ -318,6 +330,19 @@ export interface AuthSession {
   clientToken: string
   siteUrl: string
   yggdrasilUrl: string
+  expired?: boolean
+}
+
+export interface AuthState {
+  accounts: AuthSession[]
+  activeUuid: string | null
+  maxAccounts: number
+}
+
+export interface AuthSwitchResult {
+  state: AuthState
+  needsRelogin: boolean
+  reloginUsername: string | null
 }
 
 export type Result<T> = { ok: true; value: T } | { ok: false; error: UserError }

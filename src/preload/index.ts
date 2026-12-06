@@ -32,10 +32,14 @@ const api: AbiApi = {
   selectProfile: (id) => ipcRenderer.invoke('profiles:select', id),
 
   getAuthConfig: () => ipcRenderer.invoke('auth:getConfig'),
+  getAuthState: () => ipcRenderer.invoke('auth:getState'),
   getAuthSession: () => ipcRenderer.invoke('auth:getSession'),
+  getAuthEndpointStatus: () => ipcRenderer.invoke('auth:getEndpointStatus'),
+  probeAuthEndpoint: () => ipcRenderer.invoke('auth:probeEndpoint'),
   authLogin: (login, password) => ipcRenderer.invoke('auth:login', login, password),
   authValidateOrRefresh: () => ipcRenderer.invoke('auth:validateOrRefresh'),
-  authLogout: () => ipcRenderer.invoke('auth:logout'),
+  authSwitchAccount: (uuid) => ipcRenderer.invoke('auth:switchAccount', uuid),
+  authLogout: (uuid) => ipcRenderer.invoke('auth:logout', uuid),
   authOpenSitePage: (pagePath) => ipcRenderer.invoke('auth:openSitePage', pagePath),
 
   loadCatalog: () => ipcRenderer.invoke('catalog:load'),

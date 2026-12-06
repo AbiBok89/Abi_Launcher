@@ -72,10 +72,14 @@ if (typeof window !== 'undefined' && !window.abi) {
     selectProfile: (id) => call('profiles_select', { id }),
 
     getAuthConfig: () => call('auth_get_config'),
+    getAuthState: () => call('auth_get_state'),
     getAuthSession: () => call('auth_get_session'),
+    getAuthEndpointStatus: () => call('auth_get_endpoint_status'),
+    probeAuthEndpoint: () => call('auth_probe_endpoint'),
     authLogin: (login, password) => call('auth_login', { login, password }),
     authValidateOrRefresh: () => call('auth_validate_or_refresh'),
-    authLogout: () => call('auth_logout'),
+    authSwitchAccount: (uuid) => call('auth_switch_account', { uuid }),
+    authLogout: (uuid) => call('auth_logout', { uuid: uuid ?? null }),
     authOpenSitePage: (pagePath) => call('auth_open_site_page', { pagePath }),
 
     loadCatalog: () => call('catalog_load'),

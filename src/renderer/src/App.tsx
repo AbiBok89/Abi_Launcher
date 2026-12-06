@@ -34,7 +34,8 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import type {
   AppInfo,
   AuthConfig,
-  AuthSession,
+  AuthEndpointStatus,
+  AuthState,
   CatalogResult,
   ConflictChoice,
   JavaInfoView,
@@ -109,12 +110,24 @@ export function App() {
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
   const [addRepoOpen, setAddRepoOpen] = useState(false)
-  const [authModalOpen, setAuthModalOpen] = useState(false)
+  const [authModalState, setAuthModalState] = useState<{
+    open: boolean
+    mode: 'login' | 'add' | 'relogin'
+    initialLogin?: string
+  }>({ open: false, mode: 'login' })
   const [authConfig, setAuthConfig] = useState<AuthConfig>({
     siteUrl: 'https://abiclub.of.by',
-    yggdrasilUrl: 'https://abiclub.of.by/api/yggdrasil'
+    yggdrasilUrl: 'https://abiclub.of.by/api/yggdrasil',
+    fallbackIp: '202.49.176.97'
   })
-  const [authSession, setAuthSession] = useState<AuthSession | null>(null)
+  const [authState, setAuthState] = useState<AuthState>({
+    accounts: [],
+    activeUuid: null,
+    maxAccounts: 3
+  })
+  const [authEndpoint, setAuthEndpoint] = useState<AuthEndpointStatus | null>(null)
+  const [switchingAccountUuid, setSwitchingAccountUuid] = useState<string | null>(null)
+  const [probingEndpoint, setProbingEndpoint] = useState(false)
   const [conflictModal, setConflictModal] = useState<{
     packKey: string
     mode: 'install' | 'play'
@@ -232,13 +245,22 @@ export function App() {
       if (updateRes.ok) setUpdateState(updateRes.value)
       if (authCfgRes.ok) setAuthConfig(authCfgRes.value)
       if (authRes.ok) {
-        setAuthSession(authRes.value)
-        if (!authRes.value) {
-          setAuthModalOpen(true)
+        setAuthState(authRes.value)
+        const active =
+          authRes.value.accounts.find((a) => a.uuid === authRes.value.activeUuid) ??
+          authRes.value.accounts[0] ??
+          null
+        if (!active) {
+          setAuthModalState({ open: true, mode: 'login' })
+        } else if (active.expired) {
+          setAuthModalState({ open: true, mode: 'relogin', initialLogin: active.username })
         }
       } else {
-        setAuthModalOpen(true)
+        setAuthModalState({ open: true, mode: 'login' })
       }
+      void window.abi.getAuthEndpointStatus().then((epRes) => {
+        if (epRes.ok) setAuthEndpoint(epRes.value)
+      })
       void refreshJava()
       void reloadCatalog()
     })()
@@ -391,18 +413,112 @@ export function App() {
     setPackJvmInput(selectedOverride?.extraJvmArgs ?? '')
   }, [selected?.key, selectedOverride?.extraJvmArgs])
 
+  const activeAuthSession = useMemo(() => {
+    const found =
+      authState.accounts.find((a) => a.uuid === authState.activeUuid) ??
+      authState.accounts[0] ??
+      null
+    return found && !found.expired ? found : null
+  }, [authState])
+
   const activeProfile = useMemo(
     () =>
-      authSession
+      activeAuthSession
         ? {
-            id: authSession.uuid,
-            name: authSession.username,
-            uuid: authSession.uuid,
+            id: activeAuthSession.uuid,
+            name: activeAuthSession.username,
+            uuid: activeAuthSession.uuid,
             createdAt: ''
           }
         : null,
-    [authSession]
+    [activeAuthSession]
   )
+
+  const openPromptForActiveAuth = useCallback(() => {
+    const rawActive =
+      authState.accounts.find((a) => a.uuid === authState.activeUuid) ??
+      authState.accounts[0] ??
+      null
+    if (rawActive?.expired) {
+      setAuthModalState({ open: true, mode: 'relogin', initialLogin: rawActive.username })
+    } else {
+      setAuthModalState({ open: true, mode: 'login' })
+    }
+  }, [authState])
+
+  const refreshAuthEndpointStatus = useCallback(async () => {
+    const epRes = await window.abi.getAuthEndpointStatus()
+    if (epRes.ok) setAuthEndpoint(epRes.value)
+  }, [])
+
+  const handleSwitchAccount = useCallback(
+    async (uuid: string) => {
+      setSwitchingAccountUuid(uuid)
+      try {
+        const res = await window.abi.authSwitchAccount(uuid)
+        if (!res.ok) {
+          pushToast(res.error.message || res.error.title, 'warn')
+          return
+        }
+        setAuthState(res.value.state)
+        if (res.value.needsRelogin) {
+          setAuthModalState({
+            open: true,
+            mode: 'relogin',
+            initialLogin: res.value.reloginUsername ?? undefined
+          })
+          pushToast('Сессия истекла — введите пароль заново', 'warn')
+        } else {
+          const next = res.value.state.accounts.find((a) => a.uuid === res.value.state.activeUuid)
+          if (next) {
+            pushToast(`Аккаунт переключён: ${next.username}`, 'ok')
+          }
+        }
+      } finally {
+        setSwitchingAccountUuid(null)
+        void refreshAuthEndpointStatus()
+      }
+    },
+    [pushToast, refreshAuthEndpointStatus]
+  )
+
+  const handleLogoutAccount = useCallback(
+    async (uuid?: string) => {
+      const res = await window.abi.authLogout(uuid)
+      if (!res.ok) {
+        pushToast(res.error.message || res.error.title, 'warn')
+        return
+      }
+      setAuthState(res.value)
+      const next = res.value.accounts.find((a) => a.uuid === res.value.activeUuid)
+      pushToast(
+        next ? `Аккаунт удалён. Активен: ${next.username}` : 'Вы вышли из аккаунта',
+        'info'
+      )
+    },
+    [pushToast]
+  )
+
+  const handleProbeAuthEndpoint = useCallback(async () => {
+    setProbingEndpoint(true)
+    try {
+      const res = await window.abi.probeAuthEndpoint()
+      if (!res.ok) {
+        pushToast(res.error.message || res.error.title, 'warn')
+        return
+      }
+      setAuthEndpoint(res.value)
+      if (res.value.mode === 'domain' && !res.value.lastError) {
+        pushToast(`Подключено по домену ${res.value.primarySiteUrl.replace(/^https?:\/\//, '')}`, 'ok')
+      } else if (res.value.mode !== 'domain') {
+        pushToast(`Используется резервный IP: ${res.value.fallbackIp || '202.49.176.97'}`, 'warn')
+      } else if (res.value.lastError) {
+        pushToast(res.value.lastError, 'warn')
+      }
+    } finally {
+      setProbingEndpoint(false)
+    }
+  }, [pushToast])
 
   const systemMemMb = appInfo?.totalMemoryMb ?? 16384
   const sliderMaxMb = Math.max(4096, Math.min(32768, Math.floor(systemMemMb / 512) * 512))
@@ -559,7 +675,8 @@ export function App() {
       if (res.error.code === 'conflict') {
         setConflictModal({ packKey, mode: 'play' })
       } else if (res.error.code === 'no-profile') {
-        setAuthModalOpen(true)
+        openPromptForActiveAuth()
+        void refreshAuthEndpointStatus()
         pushToast('Войдите в аккаунт перед запуском игры', 'warn')
       } else {
         setActionError(res.error)
@@ -587,7 +704,7 @@ export function App() {
       return
     }
     if (!activeProfile) {
-      setAuthModalOpen(true)
+      openPromptForActiveAuth()
       pushToast('Войдите в аккаунт перед запуском игры', 'warn')
       return
     }
@@ -1045,14 +1162,17 @@ export function App() {
 
               <div className="pt-1.5 mt-1 border-t border-slate-200/80 dark:border-slate-800/80">
                 <AuthAccountCard
-                  session={authSession}
+                  authState={authState}
+                  endpointStatus={authEndpoint}
                   siteUrl={authConfig.siteUrl}
-                  onOpenLogin={() => setAuthModalOpen(true)}
-                  onLogout={async () => {
-                    await window.abi.authLogout()
-                    setAuthSession(null)
-                    pushToast('Вы вышли из аккаунта', 'info')
-                  }}
+                  switchingUuid={switchingAccountUuid}
+                  probingEndpoint={probingEndpoint}
+                  onOpenLogin={(mode, initialLogin) =>
+                    setAuthModalState({ open: true, mode, initialLogin })
+                  }
+                  onSwitchAccount={handleSwitchAccount}
+                  onLogout={handleLogoutAccount}
+                  onProbeEndpoint={handleProbeAuthEndpoint}
                   onOpenSitePage={(pagePath) => {
                     void window.abi.authOpenSitePage(pagePath)
                   }}
@@ -1441,7 +1561,7 @@ export function App() {
                                 onFixJava={() => void applyPreflightFix(selected.key, 'java')}
                                 onFixMemory={() => void applyPreflightFix(selected.key, 'memory')}
                                 onFixAll={() => void applyPreflightFix(selected.key, 'all')}
-                                onSelectProfile={() => setAuthModalOpen(true)}
+                                onSelectProfile={openPromptForActiveAuth}
                               />
                             )}
 
@@ -2047,12 +2167,21 @@ export function App() {
         )}
 
         <AuthLoginModal
-          open={authModalOpen}
+          open={authModalState.open}
+          mode={authModalState.mode}
+          initialLogin={authModalState.initialLogin}
+          accountsCount={authState.accounts.length}
+          maxAccounts={authState.maxAccounts}
+          endpointStatus={authEndpoint}
           siteUrl={authConfig.siteUrl}
-          onClose={() => setAuthModalOpen(false)}
-          onSuccess={(session) => {
-            setAuthSession(session)
-            pushToast(`Добро пожаловать, ${session.username}!`, 'ok')
+          onClose={() => setAuthModalState((prev) => ({ ...prev, open: false }))}
+          onSuccess={(nextState) => {
+            setAuthState(nextState)
+            void refreshAuthEndpointStatus()
+            const active = nextState.accounts.find((a) => a.uuid === nextState.activeUuid)
+            if (active) {
+              pushToast(`Добро пожаловать, ${active.username}!`, 'ok')
+            }
           }}
           onOpenSitePage={(pagePath) => {
             void window.abi.authOpenSitePage(pagePath)

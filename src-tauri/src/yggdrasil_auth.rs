@@ -1,14 +1,24 @@
-use crate::auth_config::AuthConfig;
+use crate::auth_config::{AuthConfig, AuthEndpointResolver, ResolvedAuthEndpoint};
 use crate::error::{AppResult, CancelToken, ErrorCode, LauncherError};
 use crate::fsutil::{ensure_dir, read_json_file, write_json_atomic};
 use crate::log::AppLogger;
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 const AUTHLIB_UPSTREAM_LATEST: &str = "https://authlib-injector.yushi.moe/artifact/latest.json";
+const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+pub const MAX_SAVED_ACCOUNTS: usize = 3;
+
+static CLIENT_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn default_max_accounts() -> usize {
+    MAX_SAVED_ACCOUNTS
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +29,55 @@ pub struct AuthSession {
     pub client_token: String,
     pub site_url: String,
     pub yggdrasil_url: String,
+    #[serde(default)]
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthState {
+    #[serde(default)]
+    pub accounts: Vec<AuthSession>,
+    #[serde(default)]
+    pub active_uuid: Option<String>,
+    #[serde(default = "default_max_accounts")]
+    pub max_accounts: usize,
+}
+
+impl Default for AuthState {
+    fn default() -> Self {
+        Self {
+            accounts: Vec::new(),
+            active_uuid: None,
+            max_accounts: MAX_SAVED_ACCOUNTS,
+        }
+    }
+}
+
+impl AuthState {
+    pub fn active_session(&self) -> Option<&AuthSession> {
+        let uuid = self.active_uuid.as_deref()?;
+        self.accounts.iter().find(|a| a.uuid == uuid)
+    }
+
+    pub fn normalize(&mut self) {
+        self.max_accounts = MAX_SAVED_ACCOUNTS;
+        if let Some(ref active) = self.active_uuid {
+            if !self.accounts.iter().any(|a| &a.uuid == active) {
+                self.active_uuid = self.accounts.first().map(|a| a.uuid.clone());
+            }
+        } else {
+            self.active_uuid = self.accounts.first().map(|a| a.uuid.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSwitchResult {
+    pub state: AuthState,
+    pub needs_relogin: bool,
+    pub relogin_username: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,60 +122,128 @@ struct UpstreamInjectorChecksums {
 
 pub struct YggdrasilAuthStore {
     file_path: PathBuf,
-    http: Client,
-    cached: Mutex<Option<AuthSession>>,
+    legacy_file_path: PathBuf,
+    cached: Mutex<Option<AuthState>>,
 }
 
 fn generate_client_token() -> String {
     let ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = CLIENT_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut h = Sha256::new();
-    h.update(format!("client:{}:{ts}", std::process::id()).as_bytes());
+    h.update(format!("client:{}:{ts}:{seq}", std::process::id()).as_bytes());
     hex::encode(&h.finalize()[..16])
 }
 
 impl YggdrasilAuthStore {
-    pub fn new(user_data_dir: PathBuf, http: Client) -> Self {
+    pub fn new(user_data_dir: PathBuf) -> Self {
         Self {
-            file_path: user_data_dir.join("auth_session.json"),
-            http,
+            file_path: user_data_dir.join("auth_sessions.json"),
+            legacy_file_path: user_data_dir.join("auth_session.json"),
             cached: Mutex::new(None),
         }
     }
 
-    pub async fn get_session(&self) -> Option<AuthSession> {
+    pub async fn get_state(&self) -> AuthState {
         {
             let g = self.cached.lock().await;
             if let Some(ref s) = *g {
-                return Some(s.clone());
+                return s.clone();
             }
         }
-        let loaded: Option<AuthSession> = read_json_file(&self.file_path).await.ok().flatten();
-        if let Some(ref s) = loaded {
-            let mut g = self.cached.lock().await;
-            *g = Some(s.clone());
+
+        let loaded: Option<AuthState> = read_json_file(&self.file_path).await.ok().flatten();
+        let mut state = match loaded {
+            Some(s) => s,
+            None => {
+                // Миграция со старого одиночного auth_session.json
+                let legacy: Option<AuthSession> =
+                    read_json_file(&self.legacy_file_path).await.ok().flatten();
+                if let Some(sess) = legacy {
+                    let st = AuthState {
+                        active_uuid: Some(sess.uuid.clone()),
+                        accounts: vec![sess],
+                        max_accounts: MAX_SAVED_ACCOUNTS,
+                    };
+                    if write_json_atomic(&self.file_path, &st).await.is_ok() {
+                        let _ = tokio::fs::remove_file(&self.legacy_file_path).await;
+                    }
+                    st
+                } else {
+                    AuthState::default()
+                }
+            }
+        };
+
+        state.normalize();
+        let mut g = self.cached.lock().await;
+        *g = Some(state.clone());
+        state
+    }
+
+    pub async fn get_session(&self) -> Option<AuthSession> {
+        let state = self.get_state().await;
+        state
+            .active_session()
+            .filter(|s| !s.expired)
+            .cloned()
+    }
+
+    async fn save_state(&self, mut state: AuthState) -> AppResult<AuthState> {
+        state.normalize();
+        write_json_atomic(&self.file_path, &state).await?;
+        let mut g = self.cached.lock().await;
+        *g = Some(state.clone());
+        Ok(state)
+    }
+
+    async fn post_json_with_fallback(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        path_suffix: &str,
+        body: &serde_json::Value,
+    ) -> (Result<Response, reqwest::Error>, ResolvedAuthEndpoint) {
+        let ep1 = resolver.resolve(cfg, false).await;
+        let url1 = format!(
+            "{}{}",
+            ep1.request_yggdrasil_url.trim_end_matches('/'),
+            path_suffix
+        );
+        match ep1
+            .client
+            .post(&url1)
+            .timeout(AUTH_REQUEST_TIMEOUT)
+            .json(body)
+            .send()
+            .await
+        {
+            Ok(resp) => (Ok(resp), ep1),
+            Err(_) => {
+                let ep2 = resolver.resolve(cfg, true).await;
+                let url2 = format!(
+                    "{}{}",
+                    ep2.request_yggdrasil_url.trim_end_matches('/'),
+                    path_suffix
+                );
+                let res2 = ep2
+                    .client
+                    .post(&url2)
+                    .timeout(AUTH_REQUEST_TIMEOUT)
+                    .json(body)
+                    .send()
+                    .await;
+                (res2, ep2)
+            }
         }
-        loaded
-    }
-
-    async fn save_session(&self, session: &AuthSession) -> AppResult<()> {
-        write_json_atomic(&self.file_path, session).await?;
-        let mut g = self.cached.lock().await;
-        *g = Some(session.clone());
-        Ok(())
-    }
-
-    async fn clear_session(&self) {
-        let _ = tokio::fs::remove_file(&self.file_path).await;
-        let mut g = self.cached.lock().await;
-        *g = None;
     }
 
     pub async fn login(
         &self,
+        resolver: &AuthEndpointResolver,
         cfg: &AuthConfig,
         username_or_email: &str,
         password: &str,
-    ) -> AppResult<AuthSession> {
+    ) -> AppResult<AuthState> {
         let login = username_or_email.trim();
         if login.is_empty() || password.is_empty() {
             return Err(LauncherError::new(
@@ -126,33 +253,37 @@ impl YggdrasilAuthStore {
             ));
         }
 
-        let client_token = self
-            .get_session()
-            .await
-            .map(|s| s.client_token)
+        let current_state = self.get_state().await;
+        let client_token = current_state
+            .accounts
+            .iter()
+            .find(|a| a.username.eq_ignore_ascii_case(login))
+            .map(|a| a.client_token.clone())
             .unwrap_or_else(generate_client_token);
 
-        let url = format!("{}/authserver/authenticate", cfg.yggdrasil_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&serde_json::json!({
-                "agent": { "name": "Minecraft", "version": 1 },
-                "username": login,
-                "password": password,
-                "clientToken": client_token,
-                "requestUser": false
-            }))
-            .send()
-            .await
-            .map_err(|e| {
-                LauncherError::new(
-                    ErrorCode::Offline,
-                    "Сервер авторизации недоступен",
-                    format!("Не удалось подключиться к {}: {e}", cfg.yggdrasil_url),
-                )
-                .with_hint("Убедитесь, что сайт/сервер авторизации запущен и доступен.")
-            })?;
+        let payload = serde_json::json!({
+            "agent": { "name": "Minecraft", "version": 1 },
+            "username": login,
+            "password": password,
+            "clientToken": client_token,
+            "requestUser": false
+        });
+
+        let (resp_res, ep) = self
+            .post_json_with_fallback(resolver, cfg, "/authserver/authenticate", &payload)
+            .await;
+
+        let resp = resp_res.map_err(|e| {
+            LauncherError::new(
+                ErrorCode::Offline,
+                "Сервер авторизации недоступен",
+                format!(
+                    "Не удалось подключиться к {}: {e}",
+                    ep.status.active_yggdrasil_url
+                ),
+            )
+            .with_hint("Убедитесь, что есть подключение к интернету и сервер авторизации работает.")
+        })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -175,61 +306,110 @@ impl YggdrasilAuthStore {
             )
         })?;
 
-        let session = AuthSession {
+        let new_session = AuthSession {
             username: auth.selected_profile.name,
-            uuid: auth.selected_profile.id,
-            access_token: auth.access_token,
-            client_token: auth.client_token,
+            uuid: auth.selected_profile.id.clone(),
+            access_token: auth.access_token.clone(),
+            client_token: auth.client_token.clone(),
             site_url: cfg.site_url.clone(),
             yggdrasil_url: cfg.yggdrasil_url.clone(),
+            expired: false,
         };
 
-        self.save_session(&session).await?;
-        Ok(session)
+        let mut next_state = self.get_state().await;
+        if let Some(existing) = next_state
+            .accounts
+            .iter_mut()
+            .find(|a| a.uuid == new_session.uuid)
+        {
+            *existing = new_session;
+        } else if next_state.accounts.len() >= MAX_SAVED_ACCOUNTS {
+            // Best-effort аннулируем свежевыданный токен, так как слоты заполнены
+            let inv_url = format!(
+                "{}/authserver/invalidate",
+                ep.request_yggdrasil_url.trim_end_matches('/')
+            );
+            let _ = ep
+                .client
+                .post(&inv_url)
+                .timeout(Duration::from_secs(4))
+                .json(&serde_json::json!({
+                    "accessToken": auth.access_token,
+                    "clientToken": auth.client_token
+                }))
+                .send()
+                .await;
+            return Err(LauncherError::new(
+                ErrorCode::NoProfile,
+                format!("Достигнут лимит аккаунтов ({MAX_SAVED_ACCOUNTS})"),
+                "Удалите один из сохранённых аккаунтов, чтобы добавить новый.",
+            ));
+        } else {
+            next_state.accounts.push(new_session);
+        }
+
+        next_state.active_uuid = Some(auth.selected_profile.id);
+        self.save_state(next_state).await
     }
 
-    pub async fn validate_or_refresh(&self, cfg: &AuthConfig) -> AppResult<Option<AuthSession>> {
-        let Some(mut session) = self.get_session().await else {
-            return Ok(None);
+    pub async fn validate_or_refresh_uuid(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        target_uuid: Option<&str>,
+    ) -> AppResult<AuthState> {
+        let mut state = self.get_state().await;
+        let uuid = match target_uuid
+            .map(str::to_string)
+            .or_else(|| state.active_uuid.clone())
+        {
+            Some(u) => u,
+            None => {
+                let _ = resolver.resolve(cfg, false).await;
+                return Ok(state);
+            }
         };
 
-        // Синхронизируем актуальные URL из конфига
+        let Some(idx) = state.accounts.iter().position(|a| a.uuid == uuid) else {
+            let _ = resolver.resolve(cfg, false).await;
+            return Ok(state);
+        };
+
+        let mut session = state.accounts[idx].clone();
+        let url_changed =
+            session.site_url != cfg.site_url || session.yggdrasil_url != cfg.yggdrasil_url;
         session.site_url = cfg.site_url.clone();
         session.yggdrasil_url = cfg.yggdrasil_url.clone();
 
-        let validate_url = format!("{}/authserver/validate", cfg.yggdrasil_url);
-        let val_res = self
-            .http
-            .post(&validate_url)
-            .json(&serde_json::json!({
-                "accessToken": session.access_token,
-                "clientToken": session.client_token
-            }))
-            .send()
+        let val_payload = serde_json::json!({
+            "accessToken": session.access_token,
+            "clientToken": session.client_token
+        });
+        let (val_res, _) = self
+            .post_json_with_fallback(resolver, cfg, "/authserver/validate", &val_payload)
             .await;
 
         match val_res {
             Ok(resp) if resp.status().as_u16() == 204 || resp.status().is_success() => {
-                return Ok(Some(session));
+                let was_expired = session.expired;
+                session.expired = false;
+                if url_changed || was_expired {
+                    state.accounts[idx] = session;
+                    return self.save_state(state).await;
+                }
+                return Ok(state);
             }
             Err(_) => {
-                // Если сервер временно недоступен — не сбрасываем локальную сессию молча
-                return Ok(Some(session));
+                // Сервер недоступен по сети — не сбрасываем локальную сессию
+                return Ok(state);
             }
             Ok(_) => {
                 // Токен невалиден или истёк — пробуем refresh
             }
         }
 
-        let refresh_url = format!("{}/authserver/refresh", cfg.yggdrasil_url);
-        let ref_res = self
-            .http
-            .post(&refresh_url)
-            .json(&serde_json::json!({
-                "accessToken": session.access_token,
-                "clientToken": session.client_token
-            }))
-            .send()
+        let (ref_res, _) = self
+            .post_json_with_fallback(resolver, cfg, "/authserver/refresh", &val_payload)
             .await;
 
         match ref_res {
@@ -241,40 +421,101 @@ impl YggdrasilAuthStore {
                         e.to_string(),
                     )
                 })?;
-                let refreshed = AuthSession {
+                state.accounts[idx] = AuthSession {
                     username: auth.selected_profile.name,
                     uuid: auth.selected_profile.id,
                     access_token: auth.access_token,
                     client_token: auth.client_token,
                     site_url: cfg.site_url.clone(),
                     yggdrasil_url: cfg.yggdrasil_url.clone(),
+                    expired: false,
                 };
-                self.save_session(&refreshed).await?;
-                Ok(Some(refreshed))
+                self.save_state(state).await
             }
             Ok(_) => {
-                self.clear_session().await;
-                Ok(None)
+                // Сервер явно отклонил refresh — помечаем сессию истёкшей, но оставляем аккаунт в списке
+                session.expired = true;
+                state.accounts[idx] = session;
+                self.save_state(state).await
             }
-            Err(_) => Ok(Some(session)),
+            Err(_) => Ok(state),
         }
     }
 
-    pub async fn logout(&self, cfg: &AuthConfig) -> AppResult<()> {
-        if let Some(session) = self.get_session().await {
-            let url = format!("{}/authserver/invalidate", cfg.yggdrasil_url);
-            let _ = self
-                .http
-                .post(&url)
-                .json(&serde_json::json!({
+    pub async fn validate_or_refresh(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+    ) -> AppResult<AuthState> {
+        self.validate_or_refresh_uuid(resolver, cfg, None).await
+    }
+
+    pub async fn switch_account(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        uuid: &str,
+    ) -> AppResult<AuthSwitchResult> {
+        let mut state = self.get_state().await;
+        if !state.accounts.iter().any(|a| a.uuid == uuid) {
+            return Err(LauncherError::new(
+                ErrorCode::NoProfile,
+                "Аккаунт не найден",
+                "Выбранный аккаунт отсутствует в списке сохранённых.",
+            ));
+        }
+
+        state.active_uuid = Some(uuid.to_string());
+        self.save_state(state).await?;
+
+        let validated_state = self
+            .validate_or_refresh_uuid(resolver, cfg, Some(uuid))
+            .await?;
+
+        let active = validated_state.active_session();
+        let needs_relogin = active.is_some_and(|s| s.expired);
+        let relogin_username = if needs_relogin {
+            active.map(|s| s.username.clone())
+        } else {
+            None
+        };
+
+        Ok(AuthSwitchResult {
+            state: validated_state,
+            needs_relogin,
+            relogin_username,
+        })
+    }
+
+    pub async fn logout(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        target_uuid: Option<&str>,
+    ) -> AppResult<AuthState> {
+        let mut state = self.get_state().await;
+        let uuid = target_uuid
+            .map(str::to_string)
+            .or_else(|| state.active_uuid.clone());
+
+        if let Some(ref target) = uuid {
+            if let Some(session) = state.accounts.iter().find(|a| &a.uuid == target).cloned() {
+                let payload = serde_json::json!({
                     "accessToken": session.access_token,
                     "clientToken": session.client_token
-                }))
-                .send()
-                .await;
+                });
+                let _ = self
+                    .post_json_with_fallback(resolver, cfg, "/authserver/invalidate", &payload)
+                    .await;
+            }
+            state.accounts.retain(|a| &a.uuid != target);
+            if state.active_uuid.as_deref() == Some(target.as_str()) {
+                state.active_uuid = state.accounts.first().map(|a| a.uuid.clone());
+            }
+            return self.save_state(state).await;
         }
-        self.clear_session().await;
-        Ok(())
+
+        Ok(state)
     }
 }
 
@@ -286,24 +527,39 @@ async fn sha256_file_hex(path: &Path) -> Option<String> {
 }
 
 pub async fn ensure_authlib_injector(
-    http: &Client,
+    ep: &ResolvedAuthEndpoint,
+    fallback_http: &Client,
     shared_dir: &Path,
-    site_url: &str,
     log: &AppLogger,
     cancel: &CancelToken,
 ) -> AppResult<PathBuf> {
     ensure_dir(shared_dir).await?;
     let jar_path = shared_dir.join("authlib-injector.jar");
 
-    // 1. Пытаемся получить метаданные с нашего сайта
-    let site_meta_url = format!("{}/api/launcher/authlib-injector", site_url.trim_end_matches('/'));
+    // 1. Пытаемся получить метаданные с нашего сайта (с учётом активного домена/IP)
+    let site_base = ep.request_site_url.trim_end_matches('/');
+    let site_meta_url = format!("{site_base}/api/launcher/authlib-injector");
     let mut download_url: Option<String> = None;
+    let mut download_client: &Client = &ep.client;
     let mut expected_sha: Option<String> = None;
 
-    if let Ok(resp) = http.get(&site_meta_url).send().await {
+    if let Ok(resp) = ep
+        .client
+        .get(&site_meta_url)
+        .timeout(AUTH_REQUEST_TIMEOUT)
+        .send()
+        .await
+    {
         if resp.status().is_success() {
             if let Ok(meta) = resp.json::<SiteInjectorMeta>().await {
-                download_url = Some(meta.download_url);
+                if meta
+                    .download_url
+                    .contains("/api/launcher/authlib-injector")
+                {
+                    download_url = Some(format!("{site_base}/api/launcher/authlib-injector?download=1"));
+                } else {
+                    download_url = Some(meta.download_url);
+                }
                 expected_sha = Some(meta.sha256.to_lowercase());
             }
         }
@@ -311,11 +567,19 @@ pub async fn ensure_authlib_injector(
 
     // 2. Fallback на официальный релиз yushi.moe, если сайт не ответил
     if download_url.is_none() {
-        if let Ok(resp) = http.get(AUTHLIB_UPSTREAM_LATEST).send().await {
+        if let Ok(resp) = fallback_http
+            .get(AUTHLIB_UPSTREAM_LATEST)
+            .timeout(AUTH_REQUEST_TIMEOUT)
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(up) = resp.json::<UpstreamInjectorMeta>().await {
                     download_url = Some(up.download_url);
-                    expected_sha = up.checksums.and_then(|c| c.sha256.map(|s| s.to_lowercase()));
+                    download_client = fallback_http;
+                    expected_sha = up
+                        .checksums
+                        .and_then(|c| c.sha256.map(|s| s.to_lowercase()));
                 }
             }
         }
@@ -345,7 +609,7 @@ pub async fn ensure_authlib_injector(
     cancel.check()?;
     log.info("auth", format!("Загрузка authlib-injector.jar из {dl_url}"));
 
-    let resp = http.get(&dl_url).send().await.map_err(|e| {
+    let resp = download_client.get(&dl_url).send().await.map_err(|e| {
         LauncherError::new(
             ErrorCode::DownloadFailed,
             "Ошибка загрузки authlib-injector",

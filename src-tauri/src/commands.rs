@@ -710,6 +710,17 @@ pub async fn auth_get_config(
 }
 
 #[tauri::command]
+pub async fn auth_get_state(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<crate::yggdrasil_auth::AuthState>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(Ok(state.service.get_auth_state().await)))
+}
+
+#[tauri::command]
 pub async fn auth_get_session(
     window: WebviewWindow,
     state: State<'_, AppContext>,
@@ -721,38 +732,85 @@ pub async fn auth_get_session(
 }
 
 #[tauri::command]
+pub async fn auth_get_endpoint_status(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<crate::auth_config::AuthEndpointStatus>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(Ok(
+        state.service.get_auth_endpoint_status().await,
+    )))
+}
+
+#[tauri::command]
+pub async fn auth_probe_endpoint(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<crate::auth_config::AuthEndpointStatus>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(Ok(
+        state.service.probe_auth_endpoint().await,
+    )))
+}
+
+#[tauri::command]
 pub async fn auth_login(
     window: WebviewWindow,
     state: State<'_, AppContext>,
     login: String,
     password: String,
-) -> Result<ResultDto<crate::yggdrasil_auth::AuthSession>, ()> {
+) -> Result<ResultDto<crate::yggdrasil_auth::AuthState>, ()> {
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
-    Ok(ResultDto::from_result(state.service.auth_login(&login, &password).await))
+    Ok(ResultDto::from_result(
+        state.service.auth_login(&login, &password).await,
+    ))
 }
 
 #[tauri::command]
 pub async fn auth_validate_or_refresh(
     window: WebviewWindow,
     state: State<'_, AppContext>,
-) -> Result<ResultDto<Option<crate::yggdrasil_auth::AuthSession>>, ()> {
+) -> Result<ResultDto<crate::yggdrasil_auth::AuthState>, ()> {
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
-    Ok(ResultDto::from_result(state.service.auth_validate_or_refresh().await))
+    Ok(ResultDto::from_result(
+        state.service.auth_validate_or_refresh().await,
+    ))
+}
+
+#[tauri::command]
+pub async fn auth_switch_account(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    uuid: String,
+) -> Result<ResultDto<crate::yggdrasil_auth::AuthSwitchResult>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(
+        state.service.auth_switch_account(&uuid).await,
+    ))
 }
 
 #[tauri::command]
 pub async fn auth_logout(
     window: WebviewWindow,
     state: State<'_, AppContext>,
-) -> Result<ResultDto<()>, ()> {
+    uuid: Option<String>,
+) -> Result<ResultDto<crate::yggdrasil_auth::AuthState>, ()> {
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
-    Ok(ResultDto::from_result(state.service.auth_logout().await))
+    Ok(ResultDto::from_result(
+        state.service.auth_logout(uuid.as_deref()).await,
+    ))
 }
 
 #[tauri::command]
@@ -765,13 +823,13 @@ pub async fn auth_open_site_page(
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
-    let cfg = state.service.get_auth_config().await;
+    let status = state.service.get_auth_endpoint_status().await;
     let rel = if page_path.starts_with('/') {
         page_path
     } else {
         format!("/{page_path}")
     };
-    let target = format!("{}{}", cfg.site_url.trim_end_matches('/'), rel);
+    let target = format!("{}{}", status.active_site_url.trim_end_matches('/'), rel);
     let res = app
         .opener()
         .open_url(target, None::<&str>)
