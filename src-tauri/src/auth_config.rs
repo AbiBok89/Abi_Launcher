@@ -19,7 +19,10 @@ pub const DEFAULT_YGGDRASIL_URL: &str = "https://abiclub.of.by/api/yggdrasil";
 /// Прямой резервный IP сервера авторизации (используется автоматически, если домен не резолвится или заблокирован).
 pub const DEFAULT_FALLBACK_IP: &str = "202.49.176.97";
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Резервный поддомен через прокси Cloudflare (для игроков из стран/сетей, где блокируется прямой IP VPS).
+pub const DEFAULT_PROXY_SITE_URL: &str = "https://eu.abiclub.of.by";
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const CACHE_TTL_OK: Duration = Duration::from_secs(300);
 const CACHE_TTL_ERR: Duration = Duration::from_secs(15);
 
@@ -55,6 +58,8 @@ pub struct AuthConfig {
     pub yggdrasil_url: String,
     #[serde(default)]
     pub fallback_ip: Option<String>,
+    #[serde(default)]
+    pub proxy_site_url: Option<String>,
 }
 
 impl Default for AuthConfig {
@@ -63,6 +68,7 @@ impl Default for AuthConfig {
             site_url: DEFAULT_SITE_URL.to_string(),
             yggdrasil_url: DEFAULT_YGGDRASIL_URL.to_string(),
             fallback_ip: Some(DEFAULT_FALLBACK_IP.to_string()),
+            proxy_site_url: Some(DEFAULT_PROXY_SITE_URL.to_string()),
         }
     }
 }
@@ -79,6 +85,24 @@ impl AuthConfig {
         }
         raw.parse::<IpAddr>().ok()
     }
+
+    /// Возвращает URL Cloudflare-зеркала, если он валиден и основной URL не указывает на localhost.
+    pub fn effective_proxy_site_url(&self) -> Option<String> {
+        if is_loopback_url(&self.site_url) || is_loopback_url(&self.yggdrasil_url) {
+            return None;
+        }
+        let raw = self.proxy_site_url.as_deref()?.trim().trim_end_matches('/');
+        if raw.is_empty() {
+            return None;
+        }
+        let Ok(parsed) = Url::parse(raw) else {
+            return None;
+        };
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return None;
+        }
+        Some(raw.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +110,7 @@ impl AuthConfig {
 pub enum AuthConnectionMode {
     Domain,
     DirectIpTls,
+    CloudflareProxy,
     DirectIpHttp,
 }
 
@@ -97,6 +122,7 @@ pub struct AuthEndpointStatus {
     pub active_yggdrasil_url: String,
     pub primary_site_url: String,
     pub fallback_ip: Option<String>,
+    pub proxy_site_url: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -183,6 +209,15 @@ impl AuthEndpointResolver {
                         ),
                     );
                 }
+                AuthConnectionMode::CloudflareProxy => {
+                    self.log.warn(
+                        "auth",
+                        format!(
+                            "Домен {} недоступен — используется Cloudflare-зеркало {}",
+                            cfg.site_url, resolved.status.active_site_url
+                        ),
+                    );
+                }
                 AuthConnectionMode::DirectIpHttp => {
                     self.log.warn(
                         "auth",
@@ -207,6 +242,7 @@ impl AuthEndpointResolver {
     async fn probe_endpoints(&self, cfg: &AuthConfig) -> (ResolvedAuthEndpoint, bool) {
         let fallback_ip = cfg.effective_fallback_ip();
         let fallback_ip_str = fallback_ip.map(|ip| ip.to_string());
+        let proxy_site = cfg.effective_proxy_site_url();
 
         // 1. Основной режим: домен
         let domain_err = match probe_yggdrasil(&self.base_http, &cfg.yggdrasil_url).await {
@@ -219,6 +255,7 @@ impl AuthEndpointResolver {
                             active_yggdrasil_url: cfg.yggdrasil_url.clone(),
                             primary_site_url: cfg.site_url.clone(),
                             fallback_ip: fallback_ip_str,
+                            proxy_site_url: proxy_site,
                             last_error: None,
                         },
                         client: self.base_http.clone(),
@@ -233,51 +270,98 @@ impl AuthEndpointResolver {
 
         let mut combined_errors = vec![format!("домен: {domain_err}")];
 
-        // 2. HTTPS с привязкой хоста на прямой IP:443 (обход DNS с сохранением TLS)
-        if let Some(ip) = fallback_ip {
-            if let Ok(parsed) = Url::parse(&cfg.site_url) {
-                if parsed.scheme() == "https" {
-                    if let Some(host) = parsed.host_str() {
-                        if host != ip.to_string() {
-                            let port = parsed.port_or_known_default().unwrap_or(443);
-                            if let Ok(pinned_client) = Client::builder()
-                                .redirect(reqwest::redirect::Policy::none())
-                                .connect_timeout(PROBE_TIMEOUT)
-                                .resolve(host, SocketAddr::new(ip, port))
-                                .build()
-                            {
-                                match probe_yggdrasil(&pinned_client, &cfg.yggdrasil_url).await {
-                                    Ok(()) => {
-                                        let http_site = format!("http://{ip}");
-                                        let http_ygg = format!("{http_site}/api/yggdrasil");
-                                        return (
-                                            ResolvedAuthEndpoint {
-                                                status: AuthEndpointStatus {
-                                                    mode: AuthConnectionMode::DirectIpTls,
-                                                    active_site_url: http_site,
-                                                    active_yggdrasil_url: http_ygg,
-                                                    primary_site_url: cfg.site_url.clone(),
-                                                    fallback_ip: fallback_ip_str,
-                                                    last_error: Some(domain_err),
-                                                },
-                                                client: pinned_client,
-                                                request_site_url: cfg.site_url.clone(),
-                                                request_yggdrasil_url: cfg.yggdrasil_url.clone(),
-                                            },
-                                            true,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        combined_errors.push(format!("IP TLS: {e}"));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        // 2. Параллельно проверяем: (A) прямой IP:443 TLS (обход DNS в РФ) и (B) Cloudflare-зеркало (обход блокировки IP за рубежом)
+        let direct_tls_fut = async {
+            let ip = fallback_ip?;
+            let parsed = Url::parse(&cfg.site_url).ok()?;
+            if parsed.scheme() != "https" {
+                return None;
             }
+            let host = parsed.host_str()?;
+            if host == ip.to_string() {
+                return None;
+            }
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let pinned_client = match Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(PROBE_TIMEOUT)
+                .resolve(host, SocketAddr::new(ip, port))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => return Some(Err(format!("IP TLS build: {e}"))),
+            };
+            Some(
+                probe_yggdrasil(&pinned_client, &cfg.yggdrasil_url)
+                    .await
+                    .map(|()| (ip, pinned_client))
+                    .map_err(|e| format!("IP TLS: {e}")),
+            )
+        };
 
-            // 3. Прямой HTTP по IP (если блокируется SNI/HTTPS или недоступен порт 443)
+        let cf_proxy_fut = async {
+            let p_site = proxy_site.as_ref()?.clone();
+            let p_ygg = format!("{p_site}/api/yggdrasil");
+            Some(
+                probe_yggdrasil(&self.base_http, &p_ygg)
+                    .await
+                    .map(|()| (p_site, p_ygg))
+                    .map_err(|e| format!("Cloudflare: {e}")),
+            )
+        };
+
+        let (tls_opt, cf_opt) = tokio::join!(direct_tls_fut, cf_proxy_fut);
+
+        if let Some(Ok((ip, pinned_client))) = tls_opt {
+            let http_site = format!("http://{ip}");
+            let http_ygg = format!("{http_site}/api/yggdrasil");
+            return (
+                ResolvedAuthEndpoint {
+                    status: AuthEndpointStatus {
+                        mode: AuthConnectionMode::DirectIpTls,
+                        active_site_url: http_site,
+                        active_yggdrasil_url: http_ygg,
+                        primary_site_url: cfg.site_url.clone(),
+                        fallback_ip: fallback_ip_str,
+                        proxy_site_url: proxy_site,
+                        last_error: Some(domain_err),
+                    },
+                    client: pinned_client,
+                    request_site_url: cfg.site_url.clone(),
+                    request_yggdrasil_url: cfg.yggdrasil_url.clone(),
+                },
+                true,
+            );
+        }
+        if let Some(Err(e)) = tls_opt {
+            combined_errors.push(e);
+        }
+
+        if let Some(Ok((p_site, p_ygg))) = cf_opt {
+            return (
+                ResolvedAuthEndpoint {
+                    status: AuthEndpointStatus {
+                        mode: AuthConnectionMode::CloudflareProxy,
+                        active_site_url: p_site.clone(),
+                        active_yggdrasil_url: p_ygg.clone(),
+                        primary_site_url: cfg.site_url.clone(),
+                        fallback_ip: fallback_ip_str,
+                        proxy_site_url: proxy_site,
+                        last_error: Some(domain_err),
+                    },
+                    client: self.base_http.clone(),
+                    request_site_url: p_site,
+                    request_yggdrasil_url: p_ygg,
+                },
+                true,
+            );
+        }
+        if let Some(Err(e)) = cf_opt {
+            combined_errors.push(e);
+        }
+
+        // 3. Прямой HTTP по IP (если блокируется SNI/HTTPS и недоступно Cloudflare-зеркало)
+        if let Some(ip) = fallback_ip {
             let http_site = format!("http://{ip}");
             let http_ygg = format!("{http_site}/api/yggdrasil");
             match probe_yggdrasil(&self.base_http, &http_ygg).await {
@@ -290,6 +374,7 @@ impl AuthEndpointResolver {
                                 active_yggdrasil_url: http_ygg.clone(),
                                 primary_site_url: cfg.site_url.clone(),
                                 fallback_ip: fallback_ip_str,
+                                proxy_site_url: proxy_site,
                                 last_error: Some(domain_err),
                             },
                             client: self.base_http.clone(),
@@ -317,6 +402,7 @@ impl AuthEndpointResolver {
                     active_yggdrasil_url: cfg.yggdrasil_url.clone(),
                     primary_site_url: cfg.site_url.clone(),
                     fallback_ip: fallback_ip_str,
+                    proxy_site_url: proxy_site,
                     last_error: Some(summary),
                 },
                 client: self.base_http.clone(),
@@ -359,11 +445,17 @@ pub async fn load_auth_config(user_data_dir: &Path) -> AuthConfig {
         cfg.site_url = DEFAULT_SITE_URL.to_string();
         cfg.yggdrasil_url = DEFAULT_YGGDRASIL_URL.to_string();
         cfg.fallback_ip = Some(DEFAULT_FALLBACK_IP.to_string());
+        cfg.proxy_site_url = Some(DEFAULT_PROXY_SITE_URL.to_string());
         migrated = true;
     }
 
     if cfg.fallback_ip.is_none() && is_abiclub_domain(&cfg.site_url) {
         cfg.fallback_ip = Some(DEFAULT_FALLBACK_IP.to_string());
+        migrated = true;
+    }
+
+    if cfg.proxy_site_url.is_none() && is_abiclub_domain(&cfg.site_url) {
+        cfg.proxy_site_url = Some(DEFAULT_PROXY_SITE_URL.to_string());
         migrated = true;
     }
 
@@ -387,6 +479,15 @@ pub async fn load_auth_config(user_data_dir: &Path) -> AuthConfig {
     if let Ok(env_fb) = std::env::var("AUTH_FALLBACK_IP") {
         let trimmed = env_fb.trim();
         cfg.fallback_ip = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    if let Ok(env_proxy) = std::env::var("AUTH_PROXY_SITE_URL") {
+        let trimmed = env_proxy.trim().trim_end_matches('/');
+        cfg.proxy_site_url = if trimmed.is_empty() {
             None
         } else {
             Some(trimmed.to_string())

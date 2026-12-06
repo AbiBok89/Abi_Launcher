@@ -310,9 +310,10 @@ export interface AuthConfig {
   siteUrl: string
   yggdrasilUrl: string
   fallbackIp?: string | null
+  proxySiteUrl?: string | null
 }
 
-export type AuthConnectionMode = 'domain' | 'direct-ip-tls' | 'direct-ip-http'
+export type AuthConnectionMode = 'domain' | 'direct-ip-tls' | 'cloudflare-proxy' | 'direct-ip-http'
 
 export interface AuthEndpointStatus {
   mode: AuthConnectionMode
@@ -320,6 +321,7 @@ export interface AuthEndpointStatus {
   activeYggdrasilUrl: string
   primarySiteUrl: string
   fallbackIp: string | null
+  proxySiteUrl: string | null
   lastError: string | null
 }
 

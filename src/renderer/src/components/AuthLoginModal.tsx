@@ -68,10 +68,17 @@ export function AuthLoginModal({
         ? 'Повторный вход в аккаунт'
         : 'Авторизация в AbiLauncher'
 
-  const isFallback = Boolean(endpointStatus && endpointStatus.mode !== 'domain')
-  const endpointSubtitle = isFallback
-    ? `Резервный IP: ${endpointStatus?.fallbackIp || '202.49.176.97'}`
-    : endpointStatus?.primarySiteUrl || siteUrl
+  const isCloudflareProxy = endpointStatus?.mode === 'cloudflare-proxy'
+  const isIpFallback = Boolean(
+    endpointStatus &&
+      (endpointStatus.mode === 'direct-ip-tls' || endpointStatus.mode === 'direct-ip-http')
+  )
+  const isFallback = isCloudflareProxy || isIpFallback
+  const endpointSubtitle = isCloudflareProxy
+    ? `Cloudflare-зеркало: ${(endpointStatus?.proxySiteUrl || endpointStatus?.activeSiteUrl || 'eu.abiclub.of.by').replace(/^https?:\/\//, '')}`
+    : isIpFallback
+      ? `Резервный IP: ${endpointStatus?.fallbackIp || '202.49.176.97'}`
+      : endpointStatus?.primarySiteUrl || siteUrl
 
   return (
     <AnimatePresence>
@@ -91,9 +98,11 @@ export function AuthLoginModal({
                 <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">{title}</h2>
                 <p
                   className={`text-[11px] font-mono truncate max-w-[320px] ${
-                    isFallback
-                      ? 'text-amber-600 dark:text-amber-400'
-                      : 'text-slate-500 dark:text-slate-400'
+                    isCloudflareProxy
+                      ? 'text-sky-600 dark:text-sky-400'
+                      : isIpFallback
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-slate-500 dark:text-slate-400'
                   }`}
                 >
                   {endpointSubtitle}

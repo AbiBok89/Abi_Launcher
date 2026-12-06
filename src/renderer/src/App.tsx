@@ -118,7 +118,8 @@ export function App() {
   const [authConfig, setAuthConfig] = useState<AuthConfig>({
     siteUrl: 'https://abiclub.of.by',
     yggdrasilUrl: 'https://abiclub.of.by/api/yggdrasil',
-    fallbackIp: '202.49.176.97'
+    fallbackIp: '202.49.176.97',
+    proxySiteUrl: 'https://eu.abiclub.of.by'
   })
   const [authState, setAuthState] = useState<AuthState>({
     accounts: [],
@@ -510,6 +511,12 @@ export function App() {
       setAuthEndpoint(res.value)
       if (res.value.mode === 'domain' && !res.value.lastError) {
         pushToast(`Подключено по домену ${res.value.primarySiteUrl.replace(/^https?:\/\//, '')}`, 'ok')
+      } else if (res.value.mode === 'cloudflare-proxy') {
+        const proxyHost = (res.value.proxySiteUrl || res.value.activeSiteUrl).replace(
+          /^https?:\/\//,
+          ''
+        )
+        pushToast(`Используется Cloudflare-зеркало: ${proxyHost}`, 'info')
       } else if (res.value.mode !== 'domain') {
         pushToast(`Используется резервный IP: ${res.value.fallbackIp || '202.49.176.97'}`, 'warn')
       } else if (res.value.lastError) {

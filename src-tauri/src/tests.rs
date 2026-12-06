@@ -266,10 +266,18 @@ async fn auth_config_migrates_legacy_domain_to_abiclub() {
     let loaded = crate::auth_config::load_auth_config(&dir).await;
     assert_eq!(loaded.site_url, "https://abiclub.of.by");
     assert_eq!(loaded.yggdrasil_url, "https://abiclub.of.by/api/yggdrasil");
+    assert_eq!(
+        loaded.proxy_site_url.as_deref(),
+        Some("https://eu.abiclub.of.by")
+    );
 
     let persisted: crate::auth_config::AuthConfig =
         serde_json::from_slice(&tokio::fs::read(&cfg_path).await.unwrap()).unwrap();
     assert_eq!(persisted.site_url, "https://abiclub.of.by");
+    assert_eq!(
+        persisted.proxy_site_url.as_deref(),
+        Some("https://eu.abiclub.of.by")
+    );
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
@@ -751,27 +759,35 @@ fn yggdrasil_launch_args_prepend_javaagent_and_real_tokens() {
 
 #[tokio::test]
 async fn auth_config_effective_fallback_ip_rules() {
-    use crate::auth_config::{AuthConfig, DEFAULT_FALLBACK_IP};
+    use crate::auth_config::{AuthConfig, DEFAULT_FALLBACK_IP, DEFAULT_PROXY_SITE_URL};
 
     let def = AuthConfig::default();
     assert_eq!(
         def.effective_fallback_ip().map(|ip| ip.to_string()),
         Some(DEFAULT_FALLBACK_IP.to_string())
     );
+    assert_eq!(
+        def.effective_proxy_site_url().as_deref(),
+        Some(DEFAULT_PROXY_SITE_URL)
+    );
 
     let local_cfg = AuthConfig {
         site_url: "http://localhost:3000".to_string(),
         yggdrasil_url: "http://localhost:3000/api/yggdrasil".to_string(),
         fallback_ip: Some(DEFAULT_FALLBACK_IP.to_string()),
+        proxy_site_url: Some(DEFAULT_PROXY_SITE_URL.to_string()),
     };
     assert_eq!(local_cfg.effective_fallback_ip(), None);
+    assert_eq!(local_cfg.effective_proxy_site_url(), None);
 
     let no_fb = AuthConfig {
         site_url: "https://abiclub.of.by".to_string(),
         yggdrasil_url: "https://abiclub.of.by/api/yggdrasil".to_string(),
         fallback_ip: None,
+        proxy_site_url: None,
     };
     assert_eq!(no_fb.effective_fallback_ip(), None);
+    assert_eq!(no_fb.effective_proxy_site_url(), None);
 }
 
 #[tokio::test]
@@ -881,6 +897,7 @@ async fn yggdrasil_multi_account_migration_limit_switch_and_logout() {
         site_url: format!("http://{addr}"),
         yggdrasil_url: format!("http://{addr}/api/yggdrasil"),
         fallback_ip: None,
+        proxy_site_url: None,
     };
     let test_client = reqwest::Client::builder()
         .no_proxy()

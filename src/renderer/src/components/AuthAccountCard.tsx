@@ -74,6 +74,16 @@ function getEndpointSummary(endpointStatus: AuthEndpointStatus | null, fallbackS
       label: `Резервный IP · ${endpointStatus.fallbackIp || '202.49.176.97'} (TLS)`
     }
   }
+  if (endpointStatus.mode === 'cloudflare-proxy') {
+    const proxyHost = (endpointStatus.proxySiteUrl || endpointStatus.activeSiteUrl).replace(
+      /^https?:\/\//,
+      ''
+    )
+    return {
+      dotClass: 'bg-sky-500',
+      label: `${proxyHost} (Cloudflare)`
+    }
+  }
   if (endpointStatus.mode === 'direct-ip-http') {
     return {
       dotClass: 'bg-amber-500',
