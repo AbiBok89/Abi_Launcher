@@ -111,6 +111,14 @@ pub fn effective_file_mode(file: &ManifestFile) -> FileMode {
     }
 }
 
+/// Возвращает true, если существующий на диске файл относится к пользовательским данным/конфигам
+/// и не должен перезаписываться при мягком ремонте сборки (`repair_pack`).
+pub fn is_repair_protected_path(rel_path: &str, mode: FileMode) -> bool {
+    mode == FileMode::Initial
+        || matches_any(rel_path, PROTECTED_USER_GLOBS)
+        || matches_any(rel_path, ALWAYS_INITIAL_USER_GLOBS)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedFileRecord {
@@ -439,6 +447,106 @@ where
         conflicts,
         conflict_files,
         warnings,
+    })
+}
+
+/// План мягкого ремонта сборки:
+/// - Полностью перепроверяет размер и SHA-256 всех управляемых файлов манифеста.
+/// - Докачивает только отсутствующие или повреждённые файлы.
+/// - Гарантированно НЕ перезаписывает и НЕ удаляет пользовательские файлы и папки
+///   (options.txt, servers.dat, xaero/, journeymap/, screenshots/, shaderpacks/, saves/,
+///    resourcepacks/, initial/пользовательские конфиги и дополнительные моды).
+pub async fn plan_pack_repair<F>(
+    instance_dir: &Path,
+    manifest: &ManifestJson,
+    cancel: &CancelToken,
+    mut on_progress: F,
+) -> AppResult<SyncPlan>
+where
+    F: FnMut(SyncProgressUpdate) + Send,
+{
+    cancel.check()?;
+    ensure_dir(instance_dir).await?;
+    let previous_state = read_pack_state(instance_dir).await;
+
+    let mut state_by_key: HashMap<String, ManagedFileRecord> = HashMap::new();
+    if let Some(ref st) = previous_state {
+        for (rel, rec) in &st.managed {
+            state_by_key.insert(path_key(rel), rec.clone());
+        }
+    }
+
+    let mut to_download = Vec::new();
+    let mut kept_by_user = Vec::new();
+    let total_files = manifest.files.len();
+
+    for (idx, file) in manifest.files.iter().enumerate() {
+        cancel.check()?;
+        let key = path_key(&file.path);
+        let abs = safe_join(instance_dir, &file.path)?;
+        assert_real_inside(instance_dir, &abs).await?;
+
+        match tokio::fs::symlink_metadata(&abs).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                to_download.push(file.clone());
+            }
+            Err(e) => return Err(e.into()),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    // Не ломаем пользовательскую папку/ссылку при мягком ремонте
+                } else if is_repair_protected_path(&file.path, file.mode) {
+                    // Пользовательский файл уже есть на диске — не трогаем
+                } else if let Some(prev) = state_by_key
+                    .get(&key)
+                    .filter(|r| r.kept_by_user.unwrap_or(false) && !file.required)
+                {
+                    let disk_sha = hash_file(&abs, ChecksumAlgo::Sha256, cancel).await?;
+                    kept_by_user.push((
+                        file.clone(),
+                        ManagedFileRecord {
+                            sha256: disk_sha,
+                            size: meta.len(),
+                            mtime_ms: modified_ms(&meta),
+                            mode: prev.mode,
+                            kept_by_user: Some(true),
+                            target_sha256: Some(file.sha256.clone()),
+                        },
+                    ));
+                } else {
+                    let size_ok = meta.len() == file.size;
+                    let hash_ok = if size_ok {
+                        hash_file(&abs, ChecksumAlgo::Sha256, cancel).await? == file.sha256
+                    } else {
+                        false
+                    };
+                    if !size_ok || !hash_ok {
+                        to_download.push(file.clone());
+                    }
+                }
+            }
+        }
+
+        let checked = idx + 1;
+        if checked % 100 == 0 || checked == total_files {
+            on_progress(SyncProgressUpdate {
+                stage: Stage::Verify,
+                label: format!("Проверка целостности файлов ({checked} / {total_files})"),
+                bytes_done: checked as u64,
+                bytes_total: total_files.max(1) as u64,
+                files_done: checked,
+                files_total: total_files,
+                speed: 0,
+            });
+        }
+    }
+
+    Ok(SyncPlan {
+        to_download,
+        to_delete: Vec::new(),
+        kept_by_user,
+        conflicts: Vec::new(),
+        conflict_files: HashMap::new(),
+        warnings: Vec::new(),
     })
 }
 

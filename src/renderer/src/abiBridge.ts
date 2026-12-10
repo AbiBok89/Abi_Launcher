@@ -76,6 +76,8 @@ if (typeof window !== 'undefined' && !window.abi) {
     getAuthSession: () => call('auth_get_session'),
     getAuthEndpointStatus: () => call('auth_get_endpoint_status'),
     probeAuthEndpoint: () => call('auth_probe_endpoint'),
+    getActiveRoute: () => call('get_active_route'),
+    getSiteAnnouncement: () => call('get_site_announcement'),
     authLogin: (login, password) => call('auth_login', { login, password }),
     authValidateOrRefresh: () => call('auth_validate_or_refresh'),
     authSwitchAccount: (uuid) => call('auth_switch_account', { uuid }),
@@ -97,6 +99,8 @@ if (typeof window !== 'undefined' && !window.abi) {
     openInstanceFolder: (packKey, subfolder) =>
       call('pack_open_folder', { packKey, subfolder: subfolder ?? null }),
     getLatestCrashReport: (packKey) => call('pack_latest_crash_report', { packKey }),
+    getLastCrashReport: (packKey) => call('get_last_crash_report', { packKey }),
+    repairPack: (packKey) => call('repair_pack', { packKey }),
     listPackContent: (packKey) => call('pack_list_content', { packKey }),
     togglePackAddon: (packKey, category, fileName) =>
       call('pack_toggle_addon', { packKey, category, fileName }),
@@ -123,7 +127,8 @@ if (typeof window !== 'undefined' && !window.abi) {
 
     onProgress: (cb) => subscribe('pack:progress', cb),
     onPackState: (cb) => subscribe('pack:state', cb),
-    onGameEvent: (cb) => subscribe('game:event', cb)
+    onGameEvent: (cb) => subscribe('game:event', cb),
+    onGameCrashed: (cb) => subscribe('abi:game-crashed', cb)
   }
 
   window.abi = api

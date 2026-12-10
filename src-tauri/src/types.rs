@@ -54,6 +54,8 @@ pub struct PackOverride {
     pub java_path: Option<String>,
     #[serde(default)]
     pub extra_jvm_args: Option<String>,
+    #[serde(default)]
+    pub jvm_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,11 +79,25 @@ pub struct Settings {
     #[serde(default)]
     pub resizable_window: bool,
     #[serde(default)]
+    pub jvm_preset: Option<String>,
+    #[serde(default = "default_true")]
+    pub discord_rpc_enabled: bool,
+    #[serde(default)]
+    pub preferred_route: Option<String>,
+    #[serde(default)]
     pub pack_overrides: HashMap<String, PackOverride>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,7 +108,7 @@ pub struct ResolutionPatch {
     pub fullscreen: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
     pub theme: Option<ThemeSetting>,
@@ -108,6 +124,11 @@ pub struct SettingsPatch {
     pub extra_jvm_args: Option<String>,
     pub auto_check_launcher_updates: Option<bool>,
     pub resizable_window: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub jvm_preset: Option<Option<String>>,
+    pub discord_rpc_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub preferred_route: Option<Option<String>>,
     pub pack_overrides: Option<HashMap<String, PackOverride>>,
 }
 
@@ -211,6 +232,10 @@ pub struct PackView {
     pub last_error: Option<UserError>,
     pub conflicts: Vec<ConflictView>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub playtime_seconds: u64,
+    #[serde(default)]
+    pub last_played_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,10 +404,61 @@ pub struct PackContentView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CrashReportView {
+pub struct CrashFileReportView {
     pub file_name: String,
     pub modified_at: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CrashDiagnosisCategory {
+    Oom,
+    Opengl,
+    Java,
+    Mod,
+    Disk,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrashReportView {
+    pub pack_key: String,
+    pub pack_name: String,
+    pub exit_code: Option<i32>,
+    pub occurred_at: String,
+    pub diagnosis_category: CrashDiagnosisCategory,
+    pub diagnosis_title: String,
+    pub diagnosis_advice: String,
+    pub crash_file_path: Option<String>,
+    pub excerpt: String,
+    pub full_report_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveRouteInfo {
+    pub route: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairPackResult {
+    pub pack: PackView,
+    pub repaired_files: usize,
+    pub total_checked: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteAnnouncement {
+    pub active: bool,
+    pub level: String,
+    pub title: String,
+    pub message: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,6 +483,10 @@ pub struct PackStateEvent {
     pub last_error: Option<UserError>,
     pub conflicts: Vec<ConflictView>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub playtime_seconds: u64,
+    #[serde(default)]
+    pub last_played_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

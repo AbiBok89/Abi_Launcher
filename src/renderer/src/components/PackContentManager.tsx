@@ -12,7 +12,8 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
-  Trash2
+  Trash2,
+  Wrench
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type {
@@ -25,10 +26,19 @@ import { formatBytes, formatDateTimeRu } from '../utils/format'
 
 type ContentSection = PackAddonCategory | 'integrity'
 
+export interface PackRepairSummary {
+  repairedFiles: number
+  totalChecked: number
+  at: string
+}
+
 interface PackContentManagerProps {
   pack: PackView
   isBusy: boolean
+  isRepairing: boolean
+  lastRepairResult: PackRepairSummary | null
   onCheckPack: () => Promise<void>
+  onRepairPack: () => Promise<void>
   onOpenFolder: (subfolder?: PackSubfolder) => void
   onToast: (message: string, tone?: 'info' | 'ok' | 'warn') => void
 }
@@ -66,7 +76,10 @@ const CATEGORY_META: Record<
 export function PackContentManager({
   pack,
   isBusy,
+  isRepairing,
+  lastRepairResult,
   onCheckPack,
+  onRepairPack,
   onOpenFolder,
   onToast
 }: PackContentManagerProps) {
@@ -453,29 +466,60 @@ export function PackContentManager({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                    Целостность файлов и резервные копии
+                    Целостность файлов и мягкий ремонт
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    Управляемые файлы отслеживаются в{' '}
-                    <span className="font-mono-tabular">.abilauncher/state.json</span>. Ваши моды,
-                    шейдеры и сохранения при проверке не удаляются.
+                    Перепроверяет хеши файлов сборки и докачивает только отсутствующие или повреждённые,
+                    не затрагивая настройки, сохранения (<span className="font-mono-tabular">saves</span>),
+                    скриншоты, карты и ваши моды.
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void onCheckPack()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50"
-                >
-                  {isBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
-                  ) : (
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy || isRepairing}
+                    onClick={() => void onCheckPack()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50"
+                  >
+                    {isBusy && !isRepairing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span>Проверить целостность</span>
+                  </button>
+
+                  {pack.installedVersion && (
+                    <button
+                      type="button"
+                      disabled={isBusy || isRepairing}
+                      onClick={() => void onRepairPack()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-[#042117] transition-colors disabled:opacity-50"
+                    >
+                      {isRepairing ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Wrench className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isRepairing ? 'Ремонт…' : 'Починить сборку'}</span>
+                    </button>
                   )}
-                  <span>Проверить целостность</span>
-                </button>
+                </div>
               </div>
+
+              {lastRepairResult && (
+                <div className="px-4 py-3 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.07] text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-emerald-800 dark:text-emerald-300">
+                    {lastRepairResult.repairedFiles > 0
+                      ? `Ремонт завершён: проверено ${lastRepairResult.totalChecked} файлов, восстановлено ${lastRepairResult.repairedFiles}.`
+                      : `Проверка при ремонте завершена: все ${lastRepairResult.totalChecked} файлов в порядке, восстановление не потребовалось.`}
+                  </span>
+                  <span className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400">
+                    {formatDateTimeRu(lastRepairResult.at)}
+                  </span>
+                </div>
+              )}
 
               <section className="space-y-3">
                 <div className="flex items-center justify-between">

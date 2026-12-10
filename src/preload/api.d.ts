@@ -1,4 +1,5 @@
 import type {
+  ActiveRouteInfo,
   AppInfo,
   AuthConfig,
   AuthEndpointStatus,
@@ -20,9 +21,12 @@ import type {
   PackView,
   ProfilesState,
   ProgressEvent,
+  RepairPackResult,
   Result,
   ServerStatus,
-  Settings
+  Settings,
+  SiteAnnouncement,
+  SmartCrashReport
 } from '@shared/types'
 
 export type SystemTheme = 'light' | 'dark'
@@ -54,6 +58,8 @@ export interface AbiApi {
   getAuthSession(): Promise<Result<AuthSession | null>>
   getAuthEndpointStatus(): Promise<Result<AuthEndpointStatus>>
   probeAuthEndpoint(): Promise<Result<AuthEndpointStatus>>
+  getActiveRoute(): Promise<Result<ActiveRouteInfo>>
+  getSiteAnnouncement(): Promise<Result<SiteAnnouncement | null>>
   authLogin(login: string, password: string): Promise<Result<AuthState>>
   authValidateOrRefresh(): Promise<Result<AuthState>>
   authSwitchAccount(uuid: string): Promise<Result<AuthSwitchResult>>
@@ -74,6 +80,8 @@ export interface AbiApi {
 
   openInstanceFolder(packKey: string, subfolder?: PackSubfolder): Promise<Result<boolean>>
   getLatestCrashReport(packKey: string): Promise<Result<CrashReportView | null>>
+  getLastCrashReport(packKey: string): Promise<Result<SmartCrashReport | null>>
+  repairPack(packKey: string): Promise<Result<RepairPackResult>>
   listPackContent(packKey: string): Promise<Result<PackContentView>>
   togglePackAddon(
     packKey: string,
@@ -110,6 +118,7 @@ export interface AbiApi {
   onProgress(cb: (ev: ProgressEvent) => void): () => void
   onPackState(cb: (ev: PackStateEvent) => void): () => void
   onGameEvent(cb: (ev: GameEvent) => void): () => void
+  onGameCrashed(cb: (report: SmartCrashReport) => void): () => void
 }
 
 declare global {

@@ -3,9 +3,10 @@ use crate::fsutil::{abs_lexical, ensure_dir};
 use crate::launcher_service::LauncherService;
 use crate::launcher_updater::{LauncherUpdater, LAUNCHER_RELEASES_PAGE_URL};
 use crate::types::{
-    AppInfo, CatalogResult, ConflictChoice, CrashReportView, JavaInfoView, LauncherUpdateState,
-    LogEntry, NewsResult, PackAddonCategory, PackContentView, PackSubfolder, PackView, PlayOptions,
-    ProfilesState, ServerStatus, Settings, SettingsPatch,
+    ActiveRouteInfo, AppInfo, CatalogResult, ConflictChoice, CrashFileReportView, CrashReportView,
+    JavaInfoView, LauncherUpdateState, LogEntry, NewsResult, PackAddonCategory, PackContentView,
+    PackSubfolder, PackView, PlayOptions, ProfilesState, RepairPackResult, ServerStatus, Settings,
+    SettingsPatch, SiteAnnouncement,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -412,13 +413,67 @@ pub async fn pack_latest_crash_report(
     window: WebviewWindow,
     state: State<'_, AppContext>,
     pack_key: String,
-) -> Result<ResultDto<Option<CrashReportView>>, ()> {
+) -> Result<ResultDto<Option<CrashFileReportView>>, ()> {
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
     Ok(ResultDto::from_result(
         state.service.get_latest_crash_report(&pack_key).await,
     ))
+}
+
+#[tauri::command]
+pub async fn get_last_crash_report(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: String,
+) -> Result<ResultDto<Option<CrashReportView>>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(Ok(state
+        .service
+        .get_last_crash_report(&pack_key))))
+}
+
+#[tauri::command]
+pub async fn get_active_route(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<ActiveRouteInfo>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(Ok(
+        state.service.get_active_route().await,
+    )))
+}
+
+#[tauri::command]
+pub async fn repair_pack(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: String,
+) -> Result<ResultDto<RepairPackResult>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(
+        state.service.repair_pack(&pack_key).await,
+    ))
+}
+
+#[tauri::command]
+pub async fn get_site_announcement(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<Option<SiteAnnouncement>>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    Ok(ResultDto::from_result(Ok(
+        state.service.get_site_announcement().await,
+    )))
 }
 
 #[tauri::command]

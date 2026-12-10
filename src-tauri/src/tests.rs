@@ -684,6 +684,23 @@ async fn servers_dat_extracts_only_abiclub_and_ping_enforces_domain() {
     let blocked = ping_minecraft_server("abibok.20tps.ru", None, 200).await;
     assert!(!blocked.online);
     assert!(blocked.error.unwrap_or_default().contains("abiclub.of.by"));
+
+    // Заглушка Anycast-прокси (HM Proxy / Сервер недоступен) при 0 игроках считается офлайном
+    assert!(crate::server_ping::is_proxy_offline_stub(
+        Some("HM Proxy"),
+        Some("Сервер недоступен"),
+        Some(0)
+    ));
+    assert!(!crate::server_ping::is_proxy_offline_stub(
+        Some("1.20.1"),
+        Some("Sky Greg Server"),
+        Some(0)
+    ));
+    assert!(!crate::server_ping::is_proxy_offline_stub(
+        Some("HM Proxy"),
+        Some("Сервер недоступен"),
+        Some(3)
+    ));
 }
 
 #[test]
@@ -953,4 +970,382 @@ async fn yggdrasil_multi_account_migration_limit_switch_and_logout() {
 
     srv_handle.abort();
     let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn crash_analyzer_categorizes_and_redacts_secrets() {
+    use crate::crash_report::{analyze_crash_text, build_smart_crash_report, format_safe_launch_params};
+    use crate::log::AppLogger;
+    use crate::types::CrashDiagnosisCategory;
+
+    assert_eq!(
+        analyze_crash_text("java.lang.OutOfMemoryError: Java heap space", "", Some(1)).0,
+        CrashDiagnosisCategory::Oom
+    );
+    assert_eq!(
+        analyze_crash_text("GLFW error 65542: WGL: The driver does not appear to support OpenGL", "", Some(-1)).0,
+        CrashDiagnosisCategory::Opengl
+    );
+    assert_eq!(
+        analyze_crash_text("", "java.lang.UnsupportedClassVersionError: compiled by a more recent version of the Java Runtime", Some(1)).0,
+        CrashDiagnosisCategory::Java
+    );
+    assert_eq!(
+        analyze_crash_text("net.minecraftforge.fml.ModLoadingException: Mod create failed", "", Some(1)).0,
+        CrashDiagnosisCategory::Mod
+    );
+    assert_eq!(
+        analyze_crash_text("", "java.io.IOException: No space left on device", Some(1)).0,
+        CrashDiagnosisCategory::Disk
+    );
+    assert_eq!(
+        analyze_crash_text("Unknown error occurred", "", Some(42)).0,
+        CrashDiagnosisCategory::Unknown
+    );
+
+    let dir = std::env::temp_dir().join(format!("abi-crash-test-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(dir.join("crash-reports")).await.unwrap();
+    tokio::fs::create_dir_all(dir.join("logs")).await.unwrap();
+
+    tokio::fs::write(
+        dir.join("crash-reports/crash-2026-12-10-client.txt"),
+        b"---- Minecraft Crash Report ----\njava.lang.OutOfMemoryError: Java heap space\naccessToken=secret-token-xyz",
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(
+        dir.join("logs/latest.log"),
+        b"[12:00:00] [Render thread/ERROR]: OutOfMemoryError\nAuthorization: Bearer my-secret-jwt",
+    )
+    .await
+    .unwrap();
+
+    let logger = AppLogger::new();
+    let launch_params = format_safe_launch_params(
+        &[
+            "--username".to_string(),
+            "AbiBok".to_string(),
+            "--accessToken".to_string(),
+            "super-secret-token".to_string(),
+        ],
+        "C:/Java/bin/javaw.exe",
+        4096,
+        Some("aikar"),
+    );
+    assert!(!launch_params.contains("super-secret-token"));
+
+    let report = build_smart_crash_report(
+        &logger,
+        "pack__tfg",
+        "TerraFirmaGreg",
+        &dir,
+        Some(1),
+        None,
+        &launch_params,
+    )
+    .await;
+
+    assert_eq!(report.pack_key, "pack__tfg");
+    assert_eq!(report.pack_name, "TerraFirmaGreg");
+    assert_eq!(report.exit_code, Some(1));
+    assert_eq!(report.diagnosis_category, CrashDiagnosisCategory::Oom);
+    assert!(report.crash_file_path.as_deref().unwrap_or("").contains("crash-2026-12-10-client.txt"));
+    assert!(!report.full_report_text.contains("secret-token-xyz"));
+    assert!(!report.full_report_text.contains("super-secret-token"));
+    assert!(report.full_report_text.contains("<скрыто>"));
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[test]
+fn jvm_presets_apply_and_respect_user_overrides() {
+    use crate::game_launcher::build_extra_jvm_args_with_preset;
+
+    let shared = Path::new("/tmp/shared");
+
+    let std_args = build_extra_jvm_args_with_preset(None, shared, Some("standard"), 8192, 17);
+    assert!(std_args.contains(&"-XX:+UseG1GC".to_string()));
+    assert!(!std_args.contains(&"-XX:+AlwaysPreTouch".to_string()));
+
+    let aikar_8g = build_extra_jvm_args_with_preset(None, shared, Some("aikar"), 8192, 17);
+    assert!(aikar_8g.contains(&"-XX:+AlwaysPreTouch".to_string()));
+    assert!(aikar_8g.contains(&"-XX:G1NewSizePercent=30".to_string()));
+
+    let aikar_12g = build_extra_jvm_args_with_preset(None, shared, Some("aikar"), 12288, 17);
+    assert!(aikar_12g.contains(&"-XX:G1NewSizePercent=40".to_string()));
+
+    let zgc_21 = build_extra_jvm_args_with_preset(None, shared, Some("zgc"), 10240, 21);
+    assert!(zgc_21.contains(&"-XX:+UseZGC".to_string()));
+    assert!(zgc_21.contains(&"-XX:+ZGenerational".to_string()));
+
+    // На Java 8 ZGC не поддерживается — безопасный откат к G1GC
+    let zgc_8 = build_extra_jvm_args_with_preset(None, shared, Some("zgc"), 8192, 8);
+    assert!(!zgc_8.contains(&"-XX:+UseZGC".to_string()));
+    assert!(zgc_8.contains(&"-XX:+UseG1GC".to_string()));
+
+    // Пользовательский флаг MaxGCPauseMillis не дублируется с пресетом Aikar
+    let override_pause = build_extra_jvm_args_with_preset(
+        Some("-XX:MaxGCPauseMillis=75 -Dcustom=1"),
+        shared,
+        Some("aikar"),
+        8192,
+        17,
+    );
+    assert_eq!(
+        override_pause
+            .iter()
+            .filter(|a| a.starts_with("-XX:MaxGCPauseMillis="))
+            .count(),
+        1
+    );
+    assert!(override_pause.contains(&"-XX:MaxGCPauseMillis=75".to_string()));
+    assert!(override_pause.contains(&"-Dcustom=1".to_string()));
+
+    // Пользовательский GC отключает GC-флаги пресета
+    let override_gc = build_extra_jvm_args_with_preset(
+        Some("-XX:+UseParallelGC"),
+        shared,
+        Some("aikar"),
+        8192,
+        17,
+    );
+    assert!(!override_gc.contains(&"-XX:+UseG1GC".to_string()));
+    assert!(override_gc.contains(&"-XX:+UseParallelGC".to_string()));
+}
+
+#[tokio::test]
+async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
+    use crate::pack_updater::{is_repair_protected_path, plan_pack_repair};
+
+    for protected in [
+        "options.txt",
+        "servers.dat",
+        "xaero/minimap/waypoints.txt",
+        "journeymap/data/mp/world.json",
+        "screenshots/2026-12-10.png",
+        "shaderpacks/BSL.zip",
+        "saves/MyWorld/level.dat",
+        "resourcepacks/Faithful.zip",
+    ] {
+        assert!(
+            is_repair_protected_path(protected, FileMode::Managed),
+            "Путь {protected} должен быть защищён при ремонте"
+        );
+    }
+    assert!(is_repair_protected_path("config/custom-mod.toml", FileMode::Initial));
+    assert!(!is_repair_protected_path("mods/create.jar", FileMode::Managed));
+
+    let dir = std::env::temp_dir().join(format!("abi-repair-test-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(dir.join("mods")).await.unwrap();
+    tokio::fs::create_dir_all(dir.join("config")).await.unwrap();
+    tokio::fs::create_dir_all(dir.join("xaero/minimap")).await.unwrap();
+    tokio::fs::create_dir_all(dir.join("saves/world")).await.unwrap();
+
+    let good_mod = b"good-mod-bytes";
+    let bad_mod_expected = b"expected-mod-bytes";
+    let user_opts = b"fov:90.0\n";
+    let user_servers = b"user-servers-nbt";
+
+    tokio::fs::write(dir.join("mods/good.jar"), good_mod).await.unwrap();
+    tokio::fs::write(dir.join("mods/corrupted.jar"), b"broken").await.unwrap();
+    tokio::fs::write(dir.join("mods/extra-user.jar"), b"user-extra").await.unwrap();
+    tokio::fs::write(dir.join("options.txt"), user_opts).await.unwrap();
+    tokio::fs::write(dir.join("servers.dat"), user_servers).await.unwrap();
+    tokio::fs::write(dir.join("config/user.toml"), b"user=true").await.unwrap();
+    tokio::fs::write(dir.join("xaero/minimap/wp.txt"), b"wp").await.unwrap();
+    tokio::fs::write(dir.join("saves/world/level.dat"), b"save").await.unwrap();
+
+    let manifest = ManifestJson {
+        schema_version: 1,
+        pack_id: "test-pack".to_string(),
+        version: "1.0.0".to_string(),
+        created_at: None,
+        minecraft: "1.20.1".to_string(),
+        loader: Loader::Vanilla,
+        java: None,
+        archives: Vec::new(),
+        files: vec![
+            ManifestFile {
+                path: "mods/good.jar".to_string(),
+                size: good_mod.len() as u64,
+                sha256: sha256_hex(good_mod),
+                mode: FileMode::Managed,
+                required: true,
+                source: ManifestFileSource::Url {
+                    url: "https://raw.githubusercontent.com/a/b/main/good.jar".to_string(),
+                },
+            },
+            ManifestFile {
+                path: "mods/corrupted.jar".to_string(),
+                size: bad_mod_expected.len() as u64,
+                sha256: sha256_hex(bad_mod_expected),
+                mode: FileMode::Managed,
+                required: true,
+                source: ManifestFileSource::Url {
+                    url: "https://raw.githubusercontent.com/a/b/main/corrupted.jar".to_string(),
+                },
+            },
+            ManifestFile {
+                path: "mods/missing.jar".to_string(),
+                size: 7,
+                sha256: sha256_hex(b"missing"),
+                mode: FileMode::Managed,
+                required: true,
+                source: ManifestFileSource::Url {
+                    url: "https://raw.githubusercontent.com/a/b/main/missing.jar".to_string(),
+                },
+            },
+            ManifestFile {
+                path: "options.txt".to_string(),
+                size: 3,
+                sha256: sha256_hex(b"def"),
+                mode: FileMode::Managed,
+                required: false,
+                source: ManifestFileSource::Url {
+                    url: "https://raw.githubusercontent.com/a/b/main/options.txt".to_string(),
+                },
+            },
+            ManifestFile {
+                path: "servers.dat".to_string(),
+                size: 3,
+                sha256: sha256_hex(b"srv"),
+                mode: FileMode::Managed,
+                required: false,
+                source: ManifestFileSource::Url {
+                    url: "https://raw.githubusercontent.com/a/b/main/servers.dat".to_string(),
+                },
+            },
+            ManifestFile {
+                path: "config/user.toml".to_string(),
+                size: 10,
+                sha256: sha256_hex(b"user=false"),
+                mode: FileMode::Initial,
+                required: false,
+                source: ManifestFileSource::Url {
+                    url: "https://raw.githubusercontent.com/a/b/main/user.toml".to_string(),
+                },
+            },
+        ],
+    };
+
+    let cancel = CancelToken::new();
+    let plan = plan_pack_repair(&dir, &manifest, &cancel, |_| {}).await.unwrap();
+    let dl_paths: Vec<&str> = plan.to_download.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(dl_paths, vec!["mods/corrupted.jar", "mods/missing.jar"]);
+    assert!(plan.to_delete.is_empty());
+    assert!(plan.conflicts.is_empty());
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn playtime_and_settings_patch_persist_correctly() {
+    use crate::storage::{PlaytimeStore, SettingsStore};
+    use crate::types::SettingsPatch;
+
+    let dir = std::env::temp_dir().join(format!("abi-pt-test-{}", std::process::id()));
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+
+    let pt = PlaytimeStore::new(dir.clone());
+    let r1 = pt
+        .record_session("pack__tfg", 120, "2026-12-10T10:00:00Z".to_string())
+        .await
+        .unwrap();
+    assert_eq!(r1.playtime_seconds, 120);
+    let r2 = pt
+        .record_session("pack__tfg", 45, "2026-12-10T11:00:00Z".to_string())
+        .await
+        .unwrap();
+    assert_eq!(r2.playtime_seconds, 165);
+    assert_eq!(r2.last_played_at.as_deref(), Some("2026-12-10T11:00:00Z"));
+
+    let ss = SettingsStore::new(dir.clone());
+    let def = ss.load().await.unwrap();
+    assert!(def.discord_rpc_enabled);
+    assert_eq!(def.jvm_preset, None);
+    assert_eq!(def.preferred_route, None);
+
+    let patch: SettingsPatch = serde_json::from_str(
+        r#"{"jvmPreset":"aikar","discordRpcEnabled":false,"preferredRoute":"cloudflare"}"#,
+    )
+    .unwrap();
+    let upd = ss.update(patch).await.unwrap();
+    assert_eq!(upd.jvm_preset.as_deref(), Some("aikar"));
+    assert!(!upd.discord_rpc_enabled);
+    assert_eq!(upd.preferred_route.as_deref(), Some("cloudflare"));
+
+    let clear_patch: SettingsPatch =
+        serde_json::from_str(r#"{"jvmPreset":null,"preferredRoute":null}"#).unwrap();
+    let cleared = ss.update(clear_patch).await.unwrap();
+    assert_eq!(cleared.jvm_preset, None);
+    assert_eq!(cleared.preferred_route, None);
+
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+}
+
+#[tokio::test]
+async fn site_announcement_and_preferred_route_work_with_mock_server() {
+    use crate::auth_config::{active_route_from_status, AuthConfig, AuthConnectionMode, AuthEndpointResolver};
+    use crate::log::AppLogger;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.contains("/api/public/announcement") {
+                    r#"{"active":true,"level":"warning","title":"Техработы","message":"Перезагрузка в 03:00","updatedAt":"2026-12-10T10:00:00Z"}"#
+                } else {
+                    r#"{"signaturePublickey":"MOCK"}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg = AuthConfig {
+        site_url: "https://nonexistent.invalid".to_string(),
+        yggdrasil_url: "https://nonexistent.invalid/api/yggdrasil".to_string(),
+        fallback_ip: None,
+        proxy_site_url: Some(format!("http://{addr}")),
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resolver = AuthEndpointResolver::new(client, AppLogger::new());
+
+    let ep = resolver
+        .resolve_with_preference(&cfg, Some("cloudflare"), false)
+        .await;
+    assert_eq!(ep.status.mode, AuthConnectionMode::CloudflareProxy);
+    let route = active_route_from_status(&ep.status);
+    assert_eq!(route.route, "cloudflare");
+    assert_eq!(route.base_url, format!("http://{addr}"));
+
+    let ann = resolver
+        .fetch_site_announcement(&cfg, Some("cloudflare"))
+        .await
+        .unwrap();
+    assert!(ann.active);
+    assert_eq!(ann.level, "warning");
+    assert_eq!(ann.title, "Техработы");
+
+    srv.abort();
 }

@@ -1,3 +1,4 @@
+use crate::crash_report::{build_smart_crash_report, format_safe_launch_params};
 use crate::error::{AppResult, CancelToken, ErrorCode, LauncherError};
 use crate::fsutil::{abs_lexical, ensure_dir, is_inside, read_json_file, write_json_atomic};
 use crate::http::{hash_file, ChecksumAlgo};
@@ -7,7 +8,7 @@ use crate::mc_version::{
 };
 use crate::minecraft_installer::PreparedRuntime;
 use crate::storage::total_system_memory_mb;
-use crate::types::{CrashReportView, GameEvent, Profile, Resolution, ServerRef};
+use crate::types::{CrashFileReportView, CrashReportView, Profile, Resolution, ServerRef};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,8 +17,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use zip::ZipArchive;
@@ -30,6 +30,75 @@ pub const DEFAULT_EXTRA_JVM_ARGS: &[&str] = &[
     "-XX:MaxGCPauseMillis=50",
     "-XX:G1HeapRegionSize=32M",
 ];
+
+pub const AIKAR_BASE_JVM_ARGS: &[&str] = &[
+    "-XX:+UseG1GC",
+    "-XX:+ParallelRefProcEnabled",
+    "-XX:MaxGCPauseMillis=200",
+    "-XX:+UnlockExperimentalVMOptions",
+    "-XX:+DisableExplicitGC",
+    "-XX:+AlwaysPreTouch",
+    "-XX:G1HeapWastePercent=5",
+    "-XX:G1MixedGCCountTarget=4",
+    "-XX:G1MixedGCLiveThresholdPercent=90",
+    "-XX:G1RSetUpdatingPauseTimePercent=5",
+    "-XX:SurvivorRatio=32",
+    "-XX:+PerfDisableSharedMem",
+    "-XX:MaxTenuringThreshold=1",
+];
+
+pub fn preset_jvm_flags(preset: Option<&str>, memory_mb: u32, java_major: u32) -> Vec<&'static str> {
+    match preset.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("aikar") => {
+            let mut flags = AIKAR_BASE_JVM_ARGS.to_vec();
+            if memory_mb >= 12288 {
+                flags.extend_from_slice(&[
+                    "-XX:G1NewSizePercent=40",
+                    "-XX:G1MaxNewSizePercent=50",
+                    "-XX:G1HeapRegionSize=16M",
+                    "-XX:G1ReservePercent=15",
+                    "-XX:InitiatingHeapOccupancyPercent=20",
+                ]);
+            } else {
+                flags.extend_from_slice(&[
+                    "-XX:G1NewSizePercent=30",
+                    "-XX:G1MaxNewSizePercent=40",
+                    "-XX:G1HeapRegionSize=8M",
+                    "-XX:G1ReservePercent=20",
+                    "-XX:InitiatingHeapOccupancyPercent=15",
+                ]);
+            }
+            flags
+        }
+        Some("zgc") if java_major >= 17 => {
+            let mut flags = vec![
+                "-XX:+UnlockExperimentalVMOptions",
+                "-XX:+UseZGC",
+                "-XX:+AlwaysPreTouch",
+                "-XX:+DisableExplicitGC",
+            ];
+            if java_major == 21 || java_major == 22 {
+                flags.push("-XX:+ZGenerational");
+            }
+            flags
+        }
+        _ => DEFAULT_EXTRA_JVM_ARGS.to_vec(),
+    }
+}
+
+fn xx_option_key(arg: &str) -> Option<String> {
+    let body = arg.strip_prefix("-XX:")?;
+    let stripped = body
+        .strip_prefix('+')
+        .or_else(|| body.strip_prefix('-'))
+        .unwrap_or(body);
+    let key = stripped.split('=').next().unwrap_or(stripped);
+    if key.is_empty() {
+        None
+    } else {
+        Some(key.to_ascii_lowercase())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct NativesCacheManifest {
@@ -99,20 +168,40 @@ pub fn parse_jvm_args(raw: Option<&str>) -> Vec<String> {
     out
 }
 
-pub fn build_extra_jvm_args(raw: Option<&str>, shared_dir: &Path) -> Vec<String> {
+pub fn build_extra_jvm_args_with_preset(
+    raw: Option<&str>,
+    shared_dir: &Path,
+    preset: Option<&str>,
+    memory_mb: u32,
+    java_major: u32,
+) -> Vec<String> {
     let lib_dir = shared_dir.join("libraries");
     let mut out = vec![format!("-DlibraryDirectory={}", lib_dir.display())];
     let user_args = parse_jvm_args(raw);
     let user_sets_gc = user_args.iter().any(|a| {
-        a.starts_with("-XX:+Use") && a.ends_with("GC")
-    });
+        a.starts_with("-XX:+Use") || a.starts_with("-XX:-Use")
+    } && a.ends_with("GC"));
+    let user_xx_keys: HashSet<String> = user_args
+        .iter()
+        .filter_map(|a| xx_option_key(a))
+        .collect();
+
     if !user_sets_gc {
-        for def in DEFAULT_EXTRA_JVM_ARGS {
-            out.push((*def).to_string());
+        for flag in preset_jvm_flags(preset, memory_mb, java_major) {
+            if let Some(key) = xx_option_key(flag) {
+                if user_xx_keys.contains(&key) {
+                    continue;
+                }
+            }
+            out.push(flag.to_string());
         }
     }
     out.extend(user_args);
     out
+}
+
+pub fn build_extra_jvm_args(raw: Option<&str>, shared_dir: &Path) -> Vec<String> {
+    build_extra_jvm_args_with_preset(raw, shared_dir, None, 8192, 17)
 }
 
 fn parse_mc_minor(mc_ver: &str) -> Option<u32> {
@@ -316,6 +405,36 @@ pub fn build_launch_arguments(
     launcher_version: &str,
     yggdrasil_auth: Option<YggdrasilLaunchAuth<'_>>,
 ) -> Vec<String> {
+    build_launch_arguments_with_preset(
+        runtime,
+        instance_dir,
+        natives_dir,
+        profile,
+        memory_mb,
+        resolution,
+        extra_jvm_args_raw,
+        None,
+        server,
+        auto_join,
+        launcher_version,
+        yggdrasil_auth,
+    )
+}
+
+pub fn build_launch_arguments_with_preset(
+    runtime: &PreparedRuntime,
+    instance_dir: &Path,
+    natives_dir: &Path,
+    profile: &Profile,
+    memory_mb: u32,
+    resolution: &Resolution,
+    extra_jvm_args_raw: Option<&str>,
+    jvm_preset: Option<&str>,
+    server: Option<&ServerRef>,
+    auto_join: bool,
+    launcher_version: &str,
+    yggdrasil_auth: Option<YggdrasilLaunchAuth<'_>>,
+) -> Vec<String> {
     let shared_dir = &runtime.shared_dir;
     let resolved = &runtime.resolved;
 
@@ -467,7 +586,13 @@ pub fn build_launch_arguments(
 
     // 4. Дополнительные JVM-аргументы (не дублируем -DlibraryDirectory если он уже в version.json)
     let has_lib_dir = args.iter().any(|a| a.starts_with("-DlibraryDirectory="));
-    for extra in build_extra_jvm_args(extra_jvm_args_raw, shared_dir) {
+    for extra in build_extra_jvm_args_with_preset(
+        extra_jvm_args_raw,
+        shared_dir,
+        jvm_preset,
+        max_mem as u32,
+        runtime.java.major_version,
+    ) {
         if has_lib_dir && extra.starts_with("-DlibraryDirectory=") {
             continue;
         }
@@ -522,7 +647,7 @@ pub fn build_launch_arguments(
 pub async fn find_latest_crash_report(
     instance_dir: &Path,
     min_mtime_secs: Option<u64>,
-) -> Option<CrashReportView> {
+) -> Option<CrashFileReportView> {
     let crash_dir = instance_dir.join("crash-reports");
     let mut rd = tokio::fs::read_dir(&crash_dir).await.ok()?;
     let mut best: Option<(String, u64, PathBuf)> = None;
@@ -567,30 +692,44 @@ pub async fn find_latest_crash_report(
 
     let modified_dt: DateTime<Utc> =
         DateTime::from_timestamp(mtime_secs as i64, 0).unwrap_or_else(Utc::now);
-    Some(CrashReportView {
+    Some(CrashFileReportView {
         file_name,
         modified_at: modified_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         content,
     })
 }
 
-pub async fn launch_game<F>(
+pub struct GameExitReport {
+    pub pack_key: String,
+    pub exit_code: Option<i32>,
+    pub duration_seconds: u64,
+    pub started_at_iso: String,
+    pub legacy_crash_report: Option<String>,
+    pub legacy_crash_report_path: Option<String>,
+    pub smart_crash: Option<CrashReportView>,
+}
+
+pub async fn launch_game<FS, FE>(
     log: &AppLogger,
     pack_key: &str,
+    pack_name: &str,
     runtime: &PreparedRuntime,
     instance_dir: &Path,
     profile: &Profile,
     memory_mb: u32,
     resolution: &Resolution,
     extra_jvm_args_raw: Option<&str>,
+    jvm_preset: Option<&str>,
     server: Option<&ServerRef>,
     auto_join: bool,
     launcher_version: &str,
     yggdrasil_auth: Option<YggdrasilLaunchAuth<'_>>,
-    on_game_event: F,
+    on_started: FS,
+    on_exited: FE,
 ) -> AppResult<()>
 where
-    F: Fn(GameEvent) + Send + Sync + 'static,
+    FS: FnOnce() + Send + 'static,
+    FE: FnOnce(GameExitReport) + Send + 'static,
 {
     let cancel = CancelToken::new();
     let natives_dir = runtime
@@ -600,7 +739,21 @@ where
         .join("natives");
     check_and_extract_natives(&runtime.shared_dir, &runtime.resolved, &natives_dir, &cancel).await?;
 
-    let args = build_launch_arguments(
+    if matches!(
+        jvm_preset.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("zgc")
+    ) && runtime.java.major_version < 17
+    {
+        log.warn(
+            "minecraft",
+            format!(
+                "Пресет ZGC требует Java 17+, но выбрана Java {} — используется стандартный G1GC",
+                runtime.java.major_version
+            ),
+        );
+    }
+
+    let args = build_launch_arguments_with_preset(
         runtime,
         instance_dir,
         &natives_dir,
@@ -608,17 +761,25 @@ where
         memory_mb,
         resolution,
         extra_jvm_args_raw,
+        jvm_preset,
         server,
         auto_join,
         launcher_version,
         yggdrasil_auth,
     );
 
+    let safe_launch_params =
+        format_safe_launch_params(&args, &runtime.java.path, memory_mb, jvm_preset);
+
     log.info(
         "minecraft",
         format!(
-            "Запуск {} (MC {}, профиль {}, ОЗУ {} МБ)",
-            runtime.version_id, runtime.resolved.minecraft_version, profile.name, memory_mb
+            "Запуск {} (MC {}, профиль {}, ОЗУ {} МБ, пресет {})",
+            runtime.version_id,
+            runtime.resolved.minecraft_version,
+            profile.name,
+            memory_mb,
+            jvm_preset.unwrap_or("standard")
         ),
     );
     log.info("minecraft", format!("Java: {}", runtime.java.path));
@@ -650,17 +811,13 @@ where
         .with_hint("Проверьте выбранную версию Java и свободный объём оперативной памяти.")
     })?;
 
+    let session_instant = Instant::now();
+    let started_at_iso = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let cb = Arc::new(on_game_event);
-    cb(GameEvent {
-        pack_key: pack_key.to_string(),
-        state: "started".to_string(),
-        exit_code: None,
-        crash_report: None,
-        crash_report_path: None,
-    });
+    on_started();
 
     let log_out = log.clone();
     let out_task = tokio::spawn(async move {
@@ -687,6 +844,7 @@ where
     });
 
     let key_owned = pack_key.to_string();
+    let name_owned = pack_name.to_string();
     let inst_owned = instance_dir.to_path_buf();
     let log_exit = log.clone();
 
@@ -695,30 +853,44 @@ where
         let _ = out_task.await;
         let _ = err_task.await;
 
+        let duration_seconds = session_instant.elapsed().as_secs();
         let exit_code = status.ok().and_then(|s| s.code());
         log_exit.info(
             "minecraft",
-            format!("Процесс Minecraft ({key_owned}) завершился с кодом {exit_code:?}"),
+            format!("Процесс Minecraft ({key_owned}) завершился с кодом {exit_code:?} (сессия {duration_seconds} с)"),
         );
 
-        let crash = if exit_code != Some(0) {
-            find_latest_crash_report(&inst_owned, Some(launch_started_secs)).await
+        let (legacy_crash, smart_crash) = if exit_code != Some(0) {
+            let legacy = find_latest_crash_report(&inst_owned, Some(launch_started_secs)).await;
+            let smart = build_smart_crash_report(
+                &log_exit,
+                &key_owned,
+                &name_owned,
+                &inst_owned,
+                exit_code,
+                Some(launch_started_secs),
+                &safe_launch_params,
+            )
+            .await;
+            (legacy, Some(smart))
         } else {
-            None
+            (None, None)
         };
 
-        cb(GameEvent {
+        on_exited(GameExitReport {
             pack_key: key_owned,
-            state: "exited".to_string(),
             exit_code,
-            crash_report_path: crash.as_ref().map(|c| {
+            duration_seconds,
+            started_at_iso,
+            legacy_crash_report_path: legacy_crash.as_ref().map(|c| {
                 inst_owned
                     .join("crash-reports")
                     .join(&c.file_name)
                     .to_string_lossy()
                     .into_owned()
             }),
-            crash_report: crash.map(|c| c.content),
+            legacy_crash_report: legacy_crash.map(|c| c.content),
+            smart_crash,
         });
     });
 

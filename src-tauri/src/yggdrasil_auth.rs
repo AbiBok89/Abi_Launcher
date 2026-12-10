@@ -200,10 +200,11 @@ impl YggdrasilAuthStore {
         &self,
         resolver: &AuthEndpointResolver,
         cfg: &AuthConfig,
+        preferred_route: Option<&str>,
         path_suffix: &str,
         body: &serde_json::Value,
     ) -> (Result<Response, reqwest::Error>, ResolvedAuthEndpoint) {
-        let ep1 = resolver.resolve(cfg, false).await;
+        let ep1 = resolver.resolve_with_preference(cfg, preferred_route, false).await;
         let url1 = format!(
             "{}{}",
             ep1.request_yggdrasil_url.trim_end_matches('/'),
@@ -219,7 +220,7 @@ impl YggdrasilAuthStore {
         {
             Ok(resp) => (Ok(resp), ep1),
             Err(_) => {
-                let ep2 = resolver.resolve(cfg, true).await;
+                let ep2 = resolver.resolve_with_preference(cfg, preferred_route, true).await;
                 let url2 = format!(
                     "{}{}",
                     ep2.request_yggdrasil_url.trim_end_matches('/'),
@@ -241,6 +242,18 @@ impl YggdrasilAuthStore {
         &self,
         resolver: &AuthEndpointResolver,
         cfg: &AuthConfig,
+        username_or_email: &str,
+        password: &str,
+    ) -> AppResult<AuthState> {
+        self.login_with_route(resolver, cfg, None, username_or_email, password)
+            .await
+    }
+
+    pub async fn login_with_route(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
         username_or_email: &str,
         password: &str,
     ) -> AppResult<AuthState> {
@@ -270,7 +283,7 @@ impl YggdrasilAuthStore {
         });
 
         let (resp_res, ep) = self
-            .post_json_with_fallback(resolver, cfg, "/authserver/authenticate", &payload)
+            .post_json_with_fallback(resolver, cfg, preferred_route, "/authserver/authenticate", &payload)
             .await;
 
         let resp = resp_res.map_err(|e| {
@@ -356,6 +369,7 @@ impl YggdrasilAuthStore {
         &self,
         resolver: &AuthEndpointResolver,
         cfg: &AuthConfig,
+        preferred_route: Option<&str>,
         target_uuid: Option<&str>,
     ) -> AppResult<AuthState> {
         let mut state = self.get_state().await;
@@ -365,13 +379,13 @@ impl YggdrasilAuthStore {
         {
             Some(u) => u,
             None => {
-                let _ = resolver.resolve(cfg, false).await;
+                let _ = resolver.resolve_with_preference(cfg, preferred_route, false).await;
                 return Ok(state);
             }
         };
 
         let Some(idx) = state.accounts.iter().position(|a| a.uuid == uuid) else {
-            let _ = resolver.resolve(cfg, false).await;
+            let _ = resolver.resolve_with_preference(cfg, preferred_route, false).await;
             return Ok(state);
         };
 
@@ -386,7 +400,7 @@ impl YggdrasilAuthStore {
             "clientToken": session.client_token
         });
         let (val_res, _) = self
-            .post_json_with_fallback(resolver, cfg, "/authserver/validate", &val_payload)
+            .post_json_with_fallback(resolver, cfg, preferred_route, "/authserver/validate", &val_payload)
             .await;
 
         match val_res {
@@ -409,7 +423,7 @@ impl YggdrasilAuthStore {
         }
 
         let (ref_res, _) = self
-            .post_json_with_fallback(resolver, cfg, "/authserver/refresh", &val_payload)
+            .post_json_with_fallback(resolver, cfg, preferred_route, "/authserver/refresh", &val_payload)
             .await;
 
         match ref_res {
@@ -447,13 +461,33 @@ impl YggdrasilAuthStore {
         resolver: &AuthEndpointResolver,
         cfg: &AuthConfig,
     ) -> AppResult<AuthState> {
-        self.validate_or_refresh_uuid(resolver, cfg, None).await
+        self.validate_or_refresh_with_route(resolver, cfg, None).await
+    }
+
+    pub async fn validate_or_refresh_with_route(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
+    ) -> AppResult<AuthState> {
+        self.validate_or_refresh_uuid(resolver, cfg, preferred_route, None)
+            .await
     }
 
     pub async fn switch_account(
         &self,
         resolver: &AuthEndpointResolver,
         cfg: &AuthConfig,
+        uuid: &str,
+    ) -> AppResult<AuthSwitchResult> {
+        self.switch_account_with_route(resolver, cfg, None, uuid).await
+    }
+
+    pub async fn switch_account_with_route(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
         uuid: &str,
     ) -> AppResult<AuthSwitchResult> {
         let mut state = self.get_state().await;
@@ -469,7 +503,7 @@ impl YggdrasilAuthStore {
         self.save_state(state).await?;
 
         let validated_state = self
-            .validate_or_refresh_uuid(resolver, cfg, Some(uuid))
+            .validate_or_refresh_uuid(resolver, cfg, preferred_route, Some(uuid))
             .await?;
 
         let active = validated_state.active_session();
@@ -493,6 +527,16 @@ impl YggdrasilAuthStore {
         cfg: &AuthConfig,
         target_uuid: Option<&str>,
     ) -> AppResult<AuthState> {
+        self.logout_with_route(resolver, cfg, None, target_uuid).await
+    }
+
+    pub async fn logout_with_route(
+        &self,
+        resolver: &AuthEndpointResolver,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
+        target_uuid: Option<&str>,
+    ) -> AppResult<AuthState> {
         let mut state = self.get_state().await;
         let uuid = target_uuid
             .map(str::to_string)
@@ -505,7 +549,7 @@ impl YggdrasilAuthStore {
                     "clientToken": session.client_token
                 });
                 let _ = self
-                    .post_json_with_fallback(resolver, cfg, "/authserver/invalidate", &payload)
+                    .post_json_with_fallback(resolver, cfg, preferred_route, "/authserver/invalidate", &payload)
                     .await;
             }
             state.accounts.retain(|a| &a.uuid != target);

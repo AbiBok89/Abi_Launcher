@@ -107,3 +107,15 @@ export function formatDateTimeRu(isoOrTs: string): string {
 export function formatServerAddress(host: string, port?: number): string {
   return port && port !== 25565 ? `${host}:${port}` : host
 }
+
+export function formatPlaytimeRu(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '0 мин'
+  const secs = Math.floor(totalSeconds)
+  if (secs < 60) return '< 1 мин'
+  const totalMinutes = Math.floor(secs / 60)
+  const hours = Math.floor(totalMinutes / 60)
+  const mins = totalMinutes % 60
+  if (hours === 0) return `${mins} мин`
+  if (mins === 0) return `${hours} ч`
+  return `${hours} ч ${mins} мин`
+}

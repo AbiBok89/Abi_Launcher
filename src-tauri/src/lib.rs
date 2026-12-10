@@ -2,7 +2,9 @@ pub mod archive;
 pub mod auth_config;
 pub mod catalog_service;
 pub mod commands;
+pub mod crash_report;
 pub mod diagnostics;
+pub mod discord_rpc;
 pub mod error;
 pub mod fsutil;
 pub mod game_launcher;
@@ -92,6 +94,11 @@ pub fn run() {
             let app_for_state = app.handle().clone();
             service.set_state_emitter(move |ev| {
                 let _ = app_for_state.emit_to("main", "pack:state", ev);
+            });
+
+            let app_for_crash = app.handle().clone();
+            service.set_crash_emitter(move |ev| {
+                let _ = app_for_crash.emit_to("main", "abi:game-crashed", ev);
             });
 
             let app_for_game = app.handle().clone();
@@ -224,6 +231,10 @@ pub fn run() {
             commands::pack_cancel,
             commands::pack_open_folder,
             commands::pack_latest_crash_report,
+            commands::get_last_crash_report,
+            commands::repair_pack,
+            commands::get_active_route,
+            commands::get_site_announcement,
             commands::pack_list_content,
             commands::pack_toggle_addon,
             commands::pack_delete_addon,

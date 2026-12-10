@@ -9,6 +9,7 @@ use crate::types::{
 use chrono::Utc;
 use md5::{Digest, Md5};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
@@ -110,7 +111,43 @@ pub fn default_settings(user_data_dir: &Path) -> Settings {
         extra_jvm_args: String::new(),
         auto_check_launcher_updates: true,
         resizable_window: cfg!(target_os = "linux"),
+        jvm_preset: None,
+        discord_rpc_enabled: true,
+        preferred_route: None,
         pack_overrides: HashMap::new(),
+    }
+}
+
+fn normalize_jvm_preset(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "standard" => Ok(Some("standard".to_string())),
+        "aikar" => Ok(Some("aikar".to_string())),
+        "zgc" => Ok(Some("zgc".to_string())),
+        _ => Err(LauncherError::new(
+            ErrorCode::Unknown,
+            "Некорректный пресет JVM",
+            format!("Неизвестный пресет «{s}». Допустимы: standard, aikar, zgc."),
+        )),
+    }
+}
+
+fn normalize_preferred_route(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "auto" => Ok(Some("auto".to_string())),
+        "domain" => Ok(Some("domain".to_string())),
+        "cloudflare" => Ok(Some("cloudflare".to_string())),
+        "directip" | "direct-ip" => Ok(Some("directIp".to_string())),
+        _ => Err(LauncherError::new(
+            ErrorCode::Unknown,
+            "Некорректный маршрут подключения",
+            format!("Неизвестный маршрут «{s}». Допустимы: auto, domain, cloudflare, directIp."),
+        )),
     }
 }
 
@@ -307,6 +344,15 @@ impl SettingsStore {
         if let Some(rw) = patch.resizable_window {
             next.resizable_window = rw;
         }
+        if let Some(preset_opt) = patch.jvm_preset {
+            next.jvm_preset = normalize_jvm_preset(preset_opt.as_deref())?;
+        }
+        if let Some(discord) = patch.discord_rpc_enabled {
+            next.discord_rpc_enabled = discord;
+        }
+        if let Some(route_opt) = patch.preferred_route {
+            next.preferred_route = normalize_preferred_route(route_opt.as_deref())?;
+        }
         if let Some(ov) = patch.pack_overrides {
             next.pack_overrides = ov;
         }
@@ -333,6 +379,9 @@ impl SettingsStore {
             }
             if let Some(ref jvm) = ov.extra_jvm_args {
                 validate_jvm_args(jvm)?;
+            }
+            if let Some(ref preset) = ov.jvm_preset {
+                normalize_jvm_preset(Some(preset.as_str()))?;
             }
         }
 
@@ -478,5 +527,64 @@ impl ProfileStore {
             return Ok(None);
         };
         Ok(st.profiles.into_iter().find(|p| p.id == sel))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackPlaytimeRecord {
+    #[serde(default)]
+    pub playtime_seconds: u64,
+    #[serde(default)]
+    pub last_played_at: Option<String>,
+}
+
+pub struct PlaytimeStore {
+    file_path: PathBuf,
+    cached: Mutex<Option<HashMap<String, PackPlaytimeRecord>>>,
+}
+
+impl PlaytimeStore {
+    pub fn new(user_data_dir: PathBuf) -> Self {
+        Self {
+            file_path: user_data_dir.join("playtime.json"),
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub async fn get_all(&self) -> HashMap<String, PackPlaytimeRecord> {
+        {
+            let g = self.cached.lock().await;
+            if let Some(ref map) = *g {
+                return map.clone();
+            }
+        }
+        let loaded: HashMap<String, PackPlaytimeRecord> =
+            read_json_file(&self.file_path).await.ok().flatten().unwrap_or_default();
+        let mut g = self.cached.lock().await;
+        *g = Some(loaded.clone());
+        loaded
+    }
+
+    pub async fn get(&self, pack_key: &str) -> PackPlaytimeRecord {
+        let all = self.get_all().await;
+        all.get(pack_key).cloned().unwrap_or_default()
+    }
+
+    pub async fn record_session(
+        &self,
+        pack_key: &str,
+        duration_seconds: u64,
+        played_at_iso: String,
+    ) -> AppResult<PackPlaytimeRecord> {
+        let mut map = self.get_all().await;
+        let entry = map.entry(pack_key.to_string()).or_default();
+        entry.playtime_seconds = entry.playtime_seconds.saturating_add(duration_seconds);
+        entry.last_played_at = Some(played_at_iso);
+        let updated = entry.clone();
+        write_json_atomic(&self.file_path, &map).await?;
+        let mut g = self.cached.lock().await;
+        *g = Some(map);
+        Ok(updated)
     }
 }

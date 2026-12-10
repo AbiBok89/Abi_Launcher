@@ -1,5 +1,6 @@
 use crate::fsutil::{read_json_file, write_json_atomic};
 use crate::log::AppLogger;
+use crate::types::{ActiveRouteInfo, SiteAnnouncement};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
@@ -136,8 +137,21 @@ pub struct ResolvedAuthEndpoint {
 
 struct CachedEndpoint {
     resolved: ResolvedAuthEndpoint,
+    preferred_route: Option<String>,
     checked_at: Instant,
     ttl: Duration,
+}
+
+pub fn active_route_from_status(status: &AuthEndpointStatus) -> ActiveRouteInfo {
+    let route = match status.mode {
+        AuthConnectionMode::Domain => "domain",
+        AuthConnectionMode::CloudflareProxy => "cloudflare",
+        AuthConnectionMode::DirectIpTls | AuthConnectionMode::DirectIpHttp => "directIp",
+    };
+    ActiveRouteInfo {
+        route: route.to_string(),
+        base_url: status.active_site_url.clone(),
+    }
 }
 
 pub struct AuthEndpointResolver {
@@ -155,26 +169,54 @@ impl AuthEndpointResolver {
         }
     }
 
+    pub async fn invalidate(&self) {
+        let mut g = self.cached.lock().await;
+        *g = None;
+    }
+
     pub async fn current_status(&self, cfg: &AuthConfig) -> AuthEndpointStatus {
+        self.current_status_with_preference(cfg, None).await
+    }
+
+    pub async fn current_status_with_preference(
+        &self,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
+    ) -> AuthEndpointStatus {
+        let pref_norm = normalize_route_pref(preferred_route);
         {
             let g = self.cached.lock().await;
             if let Some(ref c) = *g {
                 if c.checked_at.elapsed() < c.ttl
                     && c.resolved.status.primary_site_url == cfg.site_url
+                    && c.preferred_route == pref_norm
                 {
                     return c.resolved.status.clone();
                 }
             }
         }
-        self.resolve(cfg, false).await.status
+        self.resolve_with_preference(cfg, preferred_route, false)
+            .await
+            .status
     }
 
     pub async fn resolve(&self, cfg: &AuthConfig, force: bool) -> ResolvedAuthEndpoint {
+        self.resolve_with_preference(cfg, None, force).await
+    }
+
+    pub async fn resolve_with_preference(
+        &self,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
+        force: bool,
+    ) -> ResolvedAuthEndpoint {
+        let pref_norm = normalize_route_pref(preferred_route);
         if !force {
             let g = self.cached.lock().await;
             if let Some(ref c) = *g {
                 if c.checked_at.elapsed() < c.ttl
                     && c.resolved.status.primary_site_url == cfg.site_url
+                    && c.preferred_route == pref_norm
                 {
                     return c.resolved.clone();
                 }
@@ -186,7 +228,9 @@ impl AuthEndpointResolver {
             g.as_ref().map(|c| c.resolved.status.mode)
         };
 
-        let (resolved, ok) = self.probe_endpoints(cfg).await;
+        let (resolved, ok) = self
+            .probe_endpoints_with_preference(cfg, pref_norm.as_deref())
+            .await;
         if prev_mode != Some(resolved.status.mode) {
             match resolved.status.mode {
                 AuthConnectionMode::Domain => {
@@ -203,8 +247,7 @@ impl AuthEndpointResolver {
                     self.log.warn(
                         "auth",
                         format!(
-                            "Домен {} недоступен — используется HTTPS через прямой IP {}",
-                            cfg.site_url,
+                            "Используется HTTPS через прямой IP {}",
                             resolved.status.fallback_ip.as_deref().unwrap_or_default()
                         ),
                     );
@@ -213,8 +256,8 @@ impl AuthEndpointResolver {
                     self.log.warn(
                         "auth",
                         format!(
-                            "Домен {} недоступен — используется Cloudflare-зеркало {}",
-                            cfg.site_url, resolved.status.active_site_url
+                            "Используется Cloudflare-зеркало {}",
+                            resolved.status.active_site_url
                         ),
                     );
                 }
@@ -222,8 +265,8 @@ impl AuthEndpointResolver {
                     self.log.warn(
                         "auth",
                         format!(
-                            "Домен {} недоступен — используется прямой HTTP {}",
-                            cfg.site_url, resolved.status.active_site_url
+                            "Используется прямой HTTP {}",
+                            resolved.status.active_site_url
                         ),
                     );
                 }
@@ -233,159 +276,255 @@ impl AuthEndpointResolver {
         let mut g = self.cached.lock().await;
         *g = Some(CachedEndpoint {
             resolved: resolved.clone(),
+            preferred_route: pref_norm,
             checked_at: Instant::now(),
             ttl: if ok { CACHE_TTL_OK } else { CACHE_TTL_ERR },
         });
         resolved
     }
 
-    async fn probe_endpoints(&self, cfg: &AuthConfig) -> (ResolvedAuthEndpoint, bool) {
-        let fallback_ip = cfg.effective_fallback_ip();
-        let fallback_ip_str = fallback_ip.map(|ip| ip.to_string());
-        let proxy_site = cfg.effective_proxy_site_url();
+    async fn try_domain(
+        &self,
+        cfg: &AuthConfig,
+        fallback_ip_str: &Option<String>,
+        proxy_site: &Option<String>,
+    ) -> Result<ResolvedAuthEndpoint, String> {
+        probe_yggdrasil(&self.base_http, &cfg.yggdrasil_url)
+            .await
+            .map(|()| ResolvedAuthEndpoint {
+                status: AuthEndpointStatus {
+                    mode: AuthConnectionMode::Domain,
+                    active_site_url: cfg.site_url.clone(),
+                    active_yggdrasil_url: cfg.yggdrasil_url.clone(),
+                    primary_site_url: cfg.site_url.clone(),
+                    fallback_ip: fallback_ip_str.clone(),
+                    proxy_site_url: proxy_site.clone(),
+                    last_error: None,
+                },
+                client: self.base_http.clone(),
+                request_site_url: cfg.site_url.clone(),
+                request_yggdrasil_url: cfg.yggdrasil_url.clone(),
+            })
+            .map_err(|e| format!("домен: {e}"))
+    }
 
-        // 1. Основной режим: домен
-        let domain_err = match probe_yggdrasil(&self.base_http, &cfg.yggdrasil_url).await {
-            Ok(()) => {
-                return (
-                    ResolvedAuthEndpoint {
-                        status: AuthEndpointStatus {
-                            mode: AuthConnectionMode::Domain,
-                            active_site_url: cfg.site_url.clone(),
-                            active_yggdrasil_url: cfg.yggdrasil_url.clone(),
-                            primary_site_url: cfg.site_url.clone(),
-                            fallback_ip: fallback_ip_str,
-                            proxy_site_url: proxy_site,
-                            last_error: None,
-                        },
-                        client: self.base_http.clone(),
-                        request_site_url: cfg.site_url.clone(),
-                        request_yggdrasil_url: cfg.yggdrasil_url.clone(),
-                    },
-                    true,
-                );
-            }
-            Err(e) => e,
+    async fn try_direct_tls(
+        &self,
+        cfg: &AuthConfig,
+        fallback_ip: Option<IpAddr>,
+        fallback_ip_str: &Option<String>,
+        proxy_site: &Option<String>,
+    ) -> Option<Result<ResolvedAuthEndpoint, String>> {
+        let ip = fallback_ip?;
+        let parsed = Url::parse(&cfg.site_url).ok()?;
+        if parsed.scheme() != "https" {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        if host == ip.to_string() {
+            return None;
+        }
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let pinned_client = match Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(PROBE_TIMEOUT)
+            .resolve(host, SocketAddr::new(ip, port))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => return Some(Err(format!("IP TLS build: {e}"))),
         };
-
-        let mut combined_errors = vec![format!("домен: {domain_err}")];
-
-        // 2. Параллельно проверяем: (A) прямой IP:443 TLS (обход DNS в РФ) и (B) Cloudflare-зеркало (обход блокировки IP за рубежом)
-        let direct_tls_fut = async {
-            let ip = fallback_ip?;
-            let parsed = Url::parse(&cfg.site_url).ok()?;
-            if parsed.scheme() != "https" {
-                return None;
-            }
-            let host = parsed.host_str()?;
-            if host == ip.to_string() {
-                return None;
-            }
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            let pinned_client = match Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(PROBE_TIMEOUT)
-                .resolve(host, SocketAddr::new(ip, port))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => return Some(Err(format!("IP TLS build: {e}"))),
-            };
-            Some(
-                probe_yggdrasil(&pinned_client, &cfg.yggdrasil_url)
-                    .await
-                    .map(|()| (ip, pinned_client))
-                    .map_err(|e| format!("IP TLS: {e}")),
-            )
-        };
-
-        let cf_proxy_fut = async {
-            let p_site = proxy_site.as_ref()?.clone();
-            let p_ygg = format!("{p_site}/api/yggdrasil");
-            Some(
-                probe_yggdrasil(&self.base_http, &p_ygg)
-                    .await
-                    .map(|()| (p_site, p_ygg))
-                    .map_err(|e| format!("Cloudflare: {e}")),
-            )
-        };
-
-        let (tls_opt, cf_opt) = tokio::join!(direct_tls_fut, cf_proxy_fut);
-
-        if let Some(Ok((ip, pinned_client))) = tls_opt {
-            let http_site = format!("http://{ip}");
-            let http_ygg = format!("{http_site}/api/yggdrasil");
-            return (
-                ResolvedAuthEndpoint {
+        let http_site = format!("http://{ip}");
+        let http_ygg = format!("{http_site}/api/yggdrasil");
+        Some(
+            probe_yggdrasil(&pinned_client, &cfg.yggdrasil_url)
+                .await
+                .map(|()| ResolvedAuthEndpoint {
                     status: AuthEndpointStatus {
                         mode: AuthConnectionMode::DirectIpTls,
                         active_site_url: http_site,
                         active_yggdrasil_url: http_ygg,
                         primary_site_url: cfg.site_url.clone(),
-                        fallback_ip: fallback_ip_str,
-                        proxy_site_url: proxy_site,
-                        last_error: Some(domain_err),
+                        fallback_ip: fallback_ip_str.clone(),
+                        proxy_site_url: proxy_site.clone(),
+                        last_error: None,
                     },
                     client: pinned_client,
                     request_site_url: cfg.site_url.clone(),
                     request_yggdrasil_url: cfg.yggdrasil_url.clone(),
-                },
-                true,
-            );
-        }
-        if let Some(Err(e)) = tls_opt {
-            combined_errors.push(e);
-        }
+                })
+                .map_err(|e| format!("IP TLS: {e}")),
+        )
+    }
 
-        if let Some(Ok((p_site, p_ygg))) = cf_opt {
-            return (
-                ResolvedAuthEndpoint {
+    async fn try_cloudflare(
+        &self,
+        cfg: &AuthConfig,
+        fallback_ip_str: &Option<String>,
+        proxy_site: &Option<String>,
+    ) -> Option<Result<ResolvedAuthEndpoint, String>> {
+        let p_site = proxy_site.as_ref()?.clone();
+        let p_ygg = format!("{p_site}/api/yggdrasil");
+        Some(
+            probe_yggdrasil(&self.base_http, &p_ygg)
+                .await
+                .map(|()| ResolvedAuthEndpoint {
                     status: AuthEndpointStatus {
                         mode: AuthConnectionMode::CloudflareProxy,
                         active_site_url: p_site.clone(),
                         active_yggdrasil_url: p_ygg.clone(),
                         primary_site_url: cfg.site_url.clone(),
-                        fallback_ip: fallback_ip_str,
-                        proxy_site_url: proxy_site,
-                        last_error: Some(domain_err),
+                        fallback_ip: fallback_ip_str.clone(),
+                        proxy_site_url: proxy_site.clone(),
+                        last_error: None,
                     },
                     client: self.base_http.clone(),
                     request_site_url: p_site,
                     request_yggdrasil_url: p_ygg,
-                },
-                true,
-            );
-        }
-        if let Some(Err(e)) = cf_opt {
-            combined_errors.push(e);
-        }
+                })
+                .map_err(|e| format!("Cloudflare: {e}")),
+        )
+    }
 
-        // 3. Прямой HTTP по IP (если блокируется SNI/HTTPS и недоступно Cloudflare-зеркало)
-        if let Some(ip) = fallback_ip {
-            let http_site = format!("http://{ip}");
-            let http_ygg = format!("{http_site}/api/yggdrasil");
-            match probe_yggdrasil(&self.base_http, &http_ygg).await {
-                Ok(()) => {
-                    return (
-                        ResolvedAuthEndpoint {
-                            status: AuthEndpointStatus {
-                                mode: AuthConnectionMode::DirectIpHttp,
-                                active_site_url: http_site.clone(),
-                                active_yggdrasil_url: http_ygg.clone(),
-                                primary_site_url: cfg.site_url.clone(),
-                                fallback_ip: fallback_ip_str,
-                                proxy_site_url: proxy_site,
-                                last_error: Some(domain_err),
-                            },
-                            client: self.base_http.clone(),
-                            request_site_url: http_site,
-                            request_yggdrasil_url: http_ygg,
-                        },
-                        true,
-                    );
+    async fn try_direct_http(
+        &self,
+        cfg: &AuthConfig,
+        fallback_ip: Option<IpAddr>,
+        fallback_ip_str: &Option<String>,
+        proxy_site: &Option<String>,
+    ) -> Option<Result<ResolvedAuthEndpoint, String>> {
+        let ip = fallback_ip?;
+        let http_site = format!("http://{ip}");
+        let http_ygg = format!("{http_site}/api/yggdrasil");
+        Some(
+            probe_yggdrasil(&self.base_http, &http_ygg)
+                .await
+                .map(|()| ResolvedAuthEndpoint {
+                    status: AuthEndpointStatus {
+                        mode: AuthConnectionMode::DirectIpHttp,
+                        active_site_url: http_site.clone(),
+                        active_yggdrasil_url: http_ygg.clone(),
+                        primary_site_url: cfg.site_url.clone(),
+                        fallback_ip: fallback_ip_str.clone(),
+                        proxy_site_url: proxy_site.clone(),
+                        last_error: None,
+                    },
+                    client: self.base_http.clone(),
+                    request_site_url: http_site,
+                    request_yggdrasil_url: http_ygg,
+                })
+                .map_err(|e| format!("IP HTTP: {e}")),
+        )
+    }
+
+    async fn probe_endpoints_with_preference(
+        &self,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
+    ) -> (ResolvedAuthEndpoint, bool) {
+        let fallback_ip = cfg.effective_fallback_ip();
+        let fallback_ip_str = fallback_ip.map(|ip| ip.to_string());
+        let proxy_site = cfg.effective_proxy_site_url();
+        let mut combined_errors = Vec::new();
+
+        match preferred_route {
+            Some("cloudflare") => {
+                if let Some(res) = self.try_cloudflare(cfg, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(ep) => return (ep, true),
+                        Err(e) => combined_errors.push(e),
+                    }
                 }
-                Err(e) => {
-                    combined_errors.push(format!("IP HTTP: {e}"));
+                match self.try_domain(cfg, &fallback_ip_str, &proxy_site).await {
+                    Ok(mut ep) => {
+                        ep.status.last_error = (!combined_errors.is_empty()).then(|| combined_errors.join("; "));
+                        return (ep, true);
+                    }
+                    Err(e) => combined_errors.push(e),
+                }
+                if let Some(res) = self.try_direct_tls(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(mut ep) => {
+                            ep.status.last_error = Some(combined_errors.join("; "));
+                            return (ep, true);
+                        }
+                        Err(e) => combined_errors.push(e),
+                    }
+                }
+                if let Some(res) = self.try_direct_http(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(mut ep) => {
+                            ep.status.last_error = Some(combined_errors.join("; "));
+                            return (ep, true);
+                        }
+                        Err(e) => combined_errors.push(e),
+                    }
+                }
+            }
+            Some("directIp") => {
+                if let Some(res) = self.try_direct_tls(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(ep) => return (ep, true),
+                        Err(e) => combined_errors.push(e),
+                    }
+                }
+                if let Some(res) = self.try_direct_http(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(ep) => return (ep, true),
+                        Err(e) => combined_errors.push(e),
+                    }
+                }
+                match self.try_domain(cfg, &fallback_ip_str, &proxy_site).await {
+                    Ok(mut ep) => {
+                        ep.status.last_error = (!combined_errors.is_empty()).then(|| combined_errors.join("; "));
+                        return (ep, true);
+                    }
+                    Err(e) => combined_errors.push(e),
+                }
+                if let Some(res) = self.try_cloudflare(cfg, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(mut ep) => {
+                            ep.status.last_error = Some(combined_errors.join("; "));
+                            return (ep, true);
+                        }
+                        Err(e) => combined_errors.push(e),
+                    }
+                }
+            }
+            _ => {
+                // "auto" или "domain": сначала основной домен, затем параллельно IP TLS и Cloudflare, затем IP HTTP.
+                let domain_err = match self.try_domain(cfg, &fallback_ip_str, &proxy_site).await {
+                    Ok(ep) => return (ep, true),
+                    Err(e) => e,
+                };
+                combined_errors.push(domain_err.clone());
+
+                let (tls_opt, cf_opt) = tokio::join!(
+                    self.try_direct_tls(cfg, fallback_ip, &fallback_ip_str, &proxy_site),
+                    self.try_cloudflare(cfg, &fallback_ip_str, &proxy_site)
+                );
+                if let Some(Ok(mut ep)) = tls_opt {
+                    ep.status.last_error = Some(domain_err);
+                    return (ep, true);
+                }
+                if let Some(Err(e)) = tls_opt {
+                    combined_errors.push(e);
+                }
+                if let Some(Ok(mut ep)) = cf_opt {
+                    ep.status.last_error = Some(domain_err);
+                    return (ep, true);
+                }
+                if let Some(Err(e)) = cf_opt {
+                    combined_errors.push(e);
+                }
+                if let Some(res) = self.try_direct_http(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
+                    match res {
+                        Ok(mut ep) => {
+                            ep.status.last_error = Some(domain_err);
+                            return (ep, true);
+                        }
+                        Err(e) => combined_errors.push(e),
+                    }
                 }
             }
         }
@@ -411,6 +550,139 @@ impl AuthEndpointResolver {
             },
             false,
         )
+    }
+
+    pub async fn fetch_site_announcement(
+        &self,
+        cfg: &AuthConfig,
+        preferred_route: Option<&str>,
+    ) -> Option<SiteAnnouncement> {
+        let ep = self
+            .resolve_with_preference(cfg, preferred_route, false)
+            .await;
+
+        let mut candidates: Vec<(AuthConnectionMode, Client, String, String)> = Vec::new();
+        candidates.push((
+            ep.status.mode,
+            ep.client.clone(),
+            ep.request_site_url.clone(),
+            ep.status.active_site_url.clone(),
+        ));
+
+        let domain_url = cfg.site_url.trim_end_matches('/').to_string();
+        if !candidates.iter().any(|(_, _, u, _)| u == &domain_url) {
+            candidates.push((
+                AuthConnectionMode::Domain,
+                self.base_http.clone(),
+                domain_url.clone(),
+                domain_url,
+            ));
+        }
+
+        if let Some(cf) = cfg.effective_proxy_site_url() {
+            if !candidates.iter().any(|(_, _, u, _)| u == &cf) {
+                candidates.push((
+                    AuthConnectionMode::CloudflareProxy,
+                    self.base_http.clone(),
+                    cf.clone(),
+                    cf,
+                ));
+            }
+        }
+
+        if let Some(ip) = cfg.effective_fallback_ip() {
+            if let Ok(parsed) = Url::parse(&cfg.site_url) {
+                if parsed.scheme() == "https" {
+                    if let Some(host) = parsed.host_str() {
+                        if host != ip.to_string() {
+                            let port = parsed.port_or_known_default().unwrap_or(443);
+                            if let Ok(pinned) = Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .connect_timeout(PROBE_TIMEOUT)
+                                .resolve(host, SocketAddr::new(ip, port))
+                                .build()
+                            {
+                                let http_site = format!("http://{ip}");
+                                if !candidates
+                                    .iter()
+                                    .any(|(m, _, _, _)| *m == AuthConnectionMode::DirectIpTls)
+                                {
+                                    candidates.push((
+                                        AuthConnectionMode::DirectIpTls,
+                                        pinned,
+                                        cfg.site_url.clone(),
+                                        http_site,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let http_site = format!("http://{ip}");
+            if !candidates.iter().any(|(_, _, u, _)| u == &http_site) {
+                candidates.push((
+                    AuthConnectionMode::DirectIpHttp,
+                    self.base_http.clone(),
+                    http_site.clone(),
+                    http_site,
+                ));
+            }
+        }
+
+        for (mode, client, req_base, active_base) in candidates {
+            let url = format!("{}/api/public/announcement", req_base.trim_end_matches('/'));
+            let Ok(resp) = client.get(&url).timeout(Duration::from_secs(4)).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            if let Ok(ann) = resp.json::<SiteAnnouncement>().await {
+                if mode != ep.status.mode {
+                    let pref_norm = normalize_route_pref(preferred_route);
+                    let mut g = self.cached.lock().await;
+                    let active_ygg = format!("{}/api/yggdrasil", active_base.trim_end_matches('/'));
+                    let req_ygg = format!("{}/api/yggdrasil", req_base.trim_end_matches('/'));
+                    *g = Some(CachedEndpoint {
+                        resolved: ResolvedAuthEndpoint {
+                            status: AuthEndpointStatus {
+                                mode,
+                                active_site_url: active_base,
+                                active_yggdrasil_url: active_ygg,
+                                primary_site_url: cfg.site_url.clone(),
+                                fallback_ip: cfg.effective_fallback_ip().map(|i| i.to_string()),
+                                proxy_site_url: cfg.effective_proxy_site_url(),
+                                last_error: None,
+                            },
+                            client,
+                            request_site_url: req_base,
+                            request_yggdrasil_url: req_ygg,
+                        },
+                        preferred_route: pref_norm,
+                        checked_at: Instant::now(),
+                        ttl: CACHE_TTL_OK,
+                    });
+                }
+                return Some(ann);
+            }
+        }
+        None
+    }
+}
+
+fn normalize_route_pref(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else if trimmed.eq_ignore_ascii_case("directip") || trimmed.eq_ignore_ascii_case("direct-ip") {
+        Some("directIp".to_string())
+    } else if trimmed.eq_ignore_ascii_case("cloudflare") {
+        Some("cloudflare".to_string())
+    } else if trimmed.eq_ignore_ascii_case("domain") {
+        Some("domain".to_string())
+    } else {
+        None
     }
 }
 

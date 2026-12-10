@@ -5,10 +5,12 @@ import {
   Bug,
   Camera,
   Check,
+  Clock,
   Copy,
   Download,
   FolderOpen,
   HardDrive,
+  Info,
   Loader2,
   Minus,
   Monitor,
@@ -21,6 +23,7 @@ import {
   RotateCcw,
   Server,
   Settings as SettingsIcon,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Square,
@@ -32,6 +35,7 @@ import {
 } from 'lucide-react'
 import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import type {
+  ActiveRouteInfo,
   AppInfo,
   AuthConfig,
   AuthEndpointStatus,
@@ -39,6 +43,7 @@ import type {
   CatalogResult,
   ConflictChoice,
   JavaInfoView,
+  JvmPreset,
   LauncherUpdateState,
   LogEntry,
   NewsResult,
@@ -49,6 +54,8 @@ import type {
   Result,
   ServerStatus,
   Settings,
+  SiteAnnouncement,
+  SmartCrashReport,
   UserError
 } from '@shared/types'
 import type { SystemTheme } from '../../preload/api'
@@ -56,12 +63,13 @@ import { AbiLogo } from './components/AbiLogo'
 import { AddRepoModal } from './components/AddRepoModal'
 import { ConflictModal } from './components/ConflictModal'
 import { ConsoleDrawer, type PackCrashInfo } from './components/ConsoleDrawer'
+import { CrashReportModal } from './components/CrashReportModal'
 import { DownloadsDrawer, type CompletedTaskItem } from './components/DownloadsDrawer'
 import { ErrorBanner } from './components/ErrorBanner'
 import { AllServersView, GlobalSettingsView } from './components/GlobalViews'
 import { MarkdownContent } from './components/MarkdownContent'
 import { MemoryAllocationBar } from './components/MemoryAllocationBar'
-import { PackContentManager } from './components/PackContentManager'
+import { PackContentManager, type PackRepairSummary } from './components/PackContentManager'
 import { PackCover } from './components/PackCover'
 import { AuthAccountCard } from './components/AuthAccountCard'
 import { AuthLoginModal } from './components/AuthLoginModal'
@@ -72,9 +80,11 @@ import {
   STATUS_LABELS,
   formatBytes,
   formatDateRu,
+  formatDateTimeRu,
   formatLoader,
   formatMemoryGb,
   formatPackVersion,
+  formatPlaytimeRu,
   formatServerAddress,
   formatSpeed,
   requiredJavaMajorForMinecraft
@@ -88,6 +98,8 @@ interface ToastItem {
   message: string
   tone: 'info' | 'ok' | 'warn'
 }
+
+const ANNOUNCEMENT_DISMISS_KEY = 'abi:dismissedAnnouncementAt'
 
 function unwrap<T>(res: Result<T>): T {
   if (!res.ok) throw new Error(`${res.error.title}: ${res.error.message}`)
@@ -150,6 +162,20 @@ export function App() {
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [updateState, setUpdateState] = useState<LauncherUpdateState | null>(null)
   const [lastCrashByPack, setLastCrashByPack] = useState<Record<string, PackCrashInfo>>({})
+  const [smartCrashByPack, setSmartCrashByPack] = useState<Record<string, SmartCrashReport>>({})
+  const [activeCrashModal, setActiveCrashModal] = useState<SmartCrashReport | null>(null)
+  const [announcement, setAnnouncement] = useState<SiteAnnouncement | null>(null)
+  const [dismissedAnnouncementAt, setDismissedAnnouncementAt] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(ANNOUNCEMENT_DISMISS_KEY)
+    } catch {
+      return null
+    }
+  })
+  const [activeRoute, setActiveRoute] = useState<ActiveRouteInfo | null>(null)
+  const [checkingRoute, setCheckingRoute] = useState(false)
+  const [repairingPackKey, setRepairingPackKey] = useState<string | null>(null)
+  const [lastRepairByPack, setLastRepairByPack] = useState<Record<string, PackRepairSummary>>({})
   const [actionError, setActionError] = useState<UserError | null>(null)
   const [copiedAddr, setCopiedAddr] = useState<string | null>(null)
   const [packJvmInput, setPackJvmInput] = useState('')
@@ -262,6 +288,12 @@ export function App() {
       void window.abi.getAuthEndpointStatus().then((epRes) => {
         if (epRes.ok) setAuthEndpoint(epRes.value)
       })
+      void window.abi.getActiveRoute().then((routeRes) => {
+        if (routeRes.ok) setActiveRoute(routeRes.value)
+      })
+      void window.abi.getSiteAnnouncement().then((annRes) => {
+        if (annRes.ok && annRes.value) setAnnouncement(annRes.value)
+      })
       void refreshJava()
       void reloadCatalog()
     })()
@@ -288,7 +320,9 @@ export function App() {
                 installedVersion: ev.installedVersion,
                 lastError: ev.lastError,
                 conflicts: ev.conflicts,
-                warnings: ev.warnings
+                warnings: ev.warnings,
+                playtimeSeconds: ev.playtimeSeconds ?? p.playtimeSeconds,
+                lastPlayedAt: ev.lastPlayedAt !== undefined ? ev.lastPlayedAt : p.lastPlayedAt
               }
             : p
         )
@@ -391,6 +425,10 @@ export function App() {
     const unsubLog = window.abi.onLog((entry) => {
       setLogs((prev) => [...prev.slice(-1199), entry])
     })
+    const unsubGameCrashed = window.abi.onGameCrashed((report) => {
+      setSmartCrashByPack((prev) => ({ ...prev, [report.packKey]: report }))
+      setActiveCrashModal(report)
+    })
 
     return () => {
       unsubTheme()
@@ -399,6 +437,7 @@ export function App() {
       unsubState()
       unsubGame()
       unsubLog()
+      unsubGameCrashed()
     }
   }, [refreshJava, reloadCatalog])
 
@@ -413,6 +452,16 @@ export function App() {
   useEffect(() => {
     setPackJvmInput(selectedOverride?.extraJvmArgs ?? '')
   }, [selected?.key, selectedOverride?.extraJvmArgs])
+
+  useEffect(() => {
+    if (!selected?.key) return
+    const packKey = selected.key
+    void window.abi.getLastCrashReport(packKey).then((res) => {
+      if (res.ok && res.value) {
+        setSmartCrashByPack((prev) => ({ ...prev, [packKey]: res.value! }))
+      }
+    })
+  }, [selected?.key])
 
   const activeAuthSession = useMemo(() => {
     const found =
@@ -448,9 +497,23 @@ export function App() {
   }, [authState])
 
   const refreshAuthEndpointStatus = useCallback(async () => {
-    const epRes = await window.abi.getAuthEndpointStatus()
+    const [epRes, routeRes] = await Promise.all([
+      window.abi.getAuthEndpointStatus(),
+      window.abi.getActiveRoute()
+    ])
     if (epRes.ok) setAuthEndpoint(epRes.value)
+    if (routeRes.ok) setActiveRoute(routeRes.value)
   }, [])
+
+  const refreshActiveRoute = useCallback(async () => {
+    setCheckingRoute(true)
+    try {
+      await window.abi.probeAuthEndpoint()
+      await refreshAuthEndpointStatus()
+    } finally {
+      setCheckingRoute(false)
+    }
+  }, [refreshAuthEndpointStatus])
 
   const handleSwitchAccount = useCallback(
     async (uuid: string) => {
@@ -524,6 +587,9 @@ export function App() {
       }
     } finally {
       setProbingEndpoint(false)
+      void window.abi.getActiveRoute().then((routeRes) => {
+        if (routeRes.ok) setActiveRoute(routeRes.value)
+      })
     }
   }, [pushToast])
 
@@ -540,7 +606,12 @@ export function App() {
 
   const updatePackOverride = async (
     packKey: string,
-    patch: { memoryMb?: number | null; javaPath?: string | null; extraJvmArgs?: string | null }
+    patch: {
+      memoryMb?: number | null
+      javaPath?: string | null
+      extraJvmArgs?: string | null
+      jvmPreset?: JvmPreset | null
+    }
   ) => {
     if (!settings) return
     const current = settings.packOverrides[packKey] ?? {}
@@ -652,6 +723,66 @@ export function App() {
       setActionError(res.error)
     } else {
       pushToast('Проверка файлов завершена', 'ok')
+    }
+  }
+
+  const handleRepairPack = async (packKey: string) => {
+    setActionError(null)
+    setRepairingPackKey(packKey)
+    try {
+      const res = await window.abi.repairPack(packKey)
+      if (!res.ok) {
+        setActionError(res.error)
+        return
+      }
+      const { pack, repairedFiles, totalChecked } = res.value
+      setCatalog((prev) => {
+        if (!prev) return prev
+        const nextPacks = prev.packs.map((p) => (p.key === pack.key ? pack : p))
+        packsRef.current = nextPacks
+        return { ...prev, packs: nextPacks }
+      })
+      setLastRepairByPack((prev) => ({
+        ...prev,
+        [packKey]: {
+          repairedFiles,
+          totalChecked,
+          at: new Date().toISOString()
+        }
+      }))
+      pushToast(
+        repairedFiles > 0
+          ? `Сборка «${pack.name}» починена: восстановлено ${repairedFiles} из ${totalChecked} файлов`
+          : `Сборка «${pack.name}» в порядке: проверено ${totalChecked} файлов`,
+        'ok'
+      )
+    } finally {
+      setRepairingPackKey((cur) => (cur === packKey ? null : cur))
+    }
+  }
+
+  const openCrashModalForPack = async (packKey: string) => {
+    const cached = smartCrashByPack[packKey]
+    if (cached) {
+      setActiveCrashModal(cached)
+      return
+    }
+    const res = await window.abi.getLastCrashReport(packKey)
+    if (res.ok && res.value) {
+      setSmartCrashByPack((prev) => ({ ...prev, [packKey]: res.value! }))
+      setActiveCrashModal(res.value)
+      return
+    }
+    setConsoleOpen(true)
+  }
+
+  const dismissAnnouncement = () => {
+    if (!announcement) return
+    setDismissedAnnouncementAt(announcement.updatedAt)
+    try {
+      window.localStorage.setItem(ANNOUNCEMENT_DISMISS_KEY, announcement.updatedAt)
+    } catch {
+      /* ignore */
     }
   }
 
@@ -785,7 +916,16 @@ export function App() {
     selected?.recommendedMemoryMb ??
     8192
   const hasAnyOverride = Boolean(
-    selectedOverride?.memoryMb || selectedOverride?.javaPath || selectedOverride?.extraJvmArgs
+    selectedOverride?.memoryMb ||
+      selectedOverride?.javaPath ||
+      selectedOverride?.extraJvmArgs ||
+      selectedOverride?.jvmPreset
+  )
+
+  const showAnnouncement = Boolean(
+    announcement &&
+      announcement.active &&
+      announcement.updatedAt !== dismissedAnnouncementAt
   )
 
   const primaryLabel = (pack: PackView) => {
@@ -974,6 +1114,56 @@ export function App() {
           </div>
         </header>
 
+        {/* Site Announcement / Maintenance Banner */}
+        <AnimatePresence>
+          {showAnnouncement && announcement && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: 'auto', opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.18 }}
+              className={`border-b px-4 py-2 shrink-0 overflow-hidden ${
+                announcement.level === 'danger'
+                  ? 'border-rose-500/35 bg-rose-500/12 text-rose-900 dark:text-rose-200'
+                  : announcement.level === 'warning'
+                    ? 'border-amber-500/35 bg-amber-500/12 text-amber-900 dark:text-amber-200'
+                    : 'border-sky-500/30 bg-sky-500/10 text-sky-900 dark:text-sky-200'
+              }`}
+              role="region"
+              aria-label="Объявление сервера"
+            >
+              <div className="flex items-center justify-between gap-3 text-xs">
+                <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+                  {announcement.level === 'danger' ? (
+                    <ShieldAlert className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
+                  ) : announcement.level === 'warning' ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                  ) : (
+                    <Info className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5 sm:mt-0" />
+                  )}
+                  <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    {announcement.title && (
+                      <span className="font-bold shrink-0">{announcement.title}</span>
+                    )}
+                    {announcement.message && (
+                      <span className="opacity-90 break-words">{announcement.message}</span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismissAnnouncement}
+                  aria-label="Закрыть объявление"
+                  title="Скрыть объявление"
+                  className="p-1 rounded-md hover:bg-black/10 dark:hover:bg-white/10 transition-colors shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Main Split Body */}
         <div className="flex flex-1 min-h-0 relative">
           {/* Left Pack-First Sidebar */}
@@ -1044,11 +1234,24 @@ export function App() {
                       className="w-11 h-11 rounded-md shrink-0 border border-slate-300/60 dark:border-slate-700/70"
                     />
                     <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="text-xs font-bold truncate leading-snug">{pack.name}</div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold truncate leading-snug">{pack.name}</span>
+                        {(smartCrashByPack[pack.key] || lastCrashByPack[pack.key]) && (
+                          <span
+                            title="Есть отчёт о последнем краше"
+                            className="shrink-0 text-rose-600 dark:text-rose-400"
+                          >
+                            <Bug className="w-3 h-3" />
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono-tabular">
                         {pack.installedVersion
                           ? formatPackVersion(pack.installedVersion)
                           : formatPackVersion(pack.version)}
+                        {(pack.playtimeSeconds ?? 0) > 0
+                          ? ` · ${formatPlaytimeRu(pack.playtimeSeconds!)}`
+                          : ''}
                       </div>
                       <div
                         title={
@@ -1167,6 +1370,35 @@ export function App() {
                 )}
               </button>
 
+              {activeRoute && (
+                <button
+                  type="button"
+                  onClick={() => setMainView('settings')}
+                  title={`Активный маршрут подключения: ${activeRoute.baseUrl}`}
+                  className="w-full px-3 py-1 rounded-md text-[11px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/50 dark:hover:bg-slate-800/50 flex items-center justify-between gap-2 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        activeRoute.route === 'domain'
+                          ? 'bg-emerald-500'
+                          : activeRoute.route === 'cloudflare'
+                            ? 'bg-sky-500'
+                            : 'bg-amber-500'
+                      }`}
+                    />
+                    <span className="truncate font-mono-tabular">
+                      {activeRoute.route === 'domain'
+                        ? 'abiclub.of.by'
+                        : activeRoute.route === 'cloudflare'
+                          ? 'eu.abiclub.of.by'
+                          : 'Прямой IP'}
+                    </span>
+                  </span>
+                  <span className="text-[10px] opacity-75 shrink-0">Маршрут</span>
+                </button>
+              )}
+
               <div className="pt-1.5 mt-1 border-t border-slate-200/80 dark:border-slate-800/80">
                 <AuthAccountCard
                   authState={authState}
@@ -1217,6 +1449,9 @@ export function App() {
                   packs={packs}
                   javaList={javaList}
                   updateState={updateState}
+                  activeRoute={activeRoute}
+                  checkingRoute={checkingRoute}
+                  onRefreshRoute={refreshActiveRoute}
                   onUpdateSettings={updateSettings}
                   onPickDirectory={async () => {
                     const dir = unwrap(await window.abi.pickDirectory(settings.installDir))
@@ -1442,6 +1677,26 @@ export function App() {
                           ? `Установлена ${selected.installedVersion}`
                           : 'Не установлена'}
                       </span>
+                      {(selected.playtimeSeconds ?? 0) > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Наиграно: {formatPlaytimeRu(selected.playtimeSeconds!)}</span>
+                        </>
+                      )}
+                      {(smartCrashByPack[selected.key] || lastCrashByPack[selected.key]) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            onClick={() => void openCrashModalForPack(selected.key)}
+                            className="inline-flex items-center gap-1 font-sans font-semibold text-rose-600 dark:text-rose-400 hover:underline"
+                            title="Открыть разбор последнего краша"
+                          >
+                            <Bug className="w-3.5 h-3.5" />
+                            <span>Краш-репорт</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -1512,27 +1767,39 @@ export function App() {
                     )}
 
                     {/* Crash Banner */}
-                    {lastCrashByPack[selected.key] && (
+                    {(smartCrashByPack[selected.key] || lastCrashByPack[selected.key]) && (
                       <div className="p-4 rounded-xl border border-rose-500/40 bg-rose-500/[0.08] flex flex-wrap items-center justify-between gap-4">
                         <div className="flex items-start gap-3 min-w-0 flex-1">
                           <Bug className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                          <div className="space-y-0.5">
+                          <div className="space-y-0.5 min-w-0">
                             <div className="text-xs font-bold text-rose-800 dark:text-rose-300">
-                              Последний запуск завершился с ошибкой (код{' '}
-                              {lastCrashByPack[selected.key].exitCode ?? '?'})
+                              {smartCrashByPack[selected.key]?.diagnosisTitle ||
+                                `Последний запуск завершился с ошибкой (код ${
+                                  lastCrashByPack[selected.key]?.exitCode ?? '?'
+                                })`}
                             </div>
                             <p className="text-xs text-slate-600 dark:text-slate-300">
-                              Откройте консоль, чтобы посмотреть краш-репорт и журнал Minecraft.
+                              {smartCrashByPack[selected.key]?.diagnosisAdvice ||
+                                'Откройте разбор краша или консоль, чтобы посмотреть краш-репорт и журнал Minecraft.'}
                             </p>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => setConsoleOpen(true)}
-                          className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          Открыть отчёт
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void openCrashModalForPack(selected.key)}
+                            className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-700 text-white transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Открыть краш-репорт
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConsoleOpen(true)}
+                            className="px-3 py-2 text-xs font-medium rounded-lg border border-rose-500/40 text-rose-700 dark:text-rose-300 hover:bg-rose-500/15 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Консоль
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -1589,6 +1856,22 @@ export function App() {
                                     <span aria-hidden="true">·</span>
                                     <span>
                                       {selected.source.official ? 'Официальный каталог' : 'Свой репозиторий'}
+                                    </span>
+                                  </div>
+                                  <div className="pt-1 flex flex-wrap items-center gap-2 text-xs">
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] text-slate-700 dark:text-slate-300 font-mono-tabular">
+                                      <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                                      <span>
+                                        Наиграно: {formatPlaytimeRu(selected.playtimeSeconds ?? 0)}
+                                      </span>
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] text-slate-600 dark:text-slate-400 font-mono-tabular">
+                                      <span>
+                                        Последний запуск:{' '}
+                                        {selected.lastPlayedAt
+                                          ? formatDateTimeRu(selected.lastPlayedAt)
+                                          : 'ещё не запускалась'}
+                                      </span>
                                     </span>
                                   </div>
                                 </section>
@@ -1949,6 +2232,41 @@ export function App() {
 
                               <hr className="border-slate-200 dark:border-slate-800" />
 
+                              {/* JVM Preset Override */}
+                              <div className="space-y-2">
+                                <label
+                                  htmlFor="pack-jvm-preset"
+                                  className="block text-xs font-semibold text-slate-900 dark:text-slate-100"
+                                >
+                                  Пресет флагов JVM для этой сборки
+                                </label>
+                                <select
+                                  id="pack-jvm-preset"
+                                  value={selectedOverride?.jvmPreset ?? ''}
+                                  onChange={(e) =>
+                                    void updatePackOverride(selected.key, {
+                                      jvmPreset: (e.target.value as JvmPreset) || null
+                                    })
+                                  }
+                                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                                >
+                                  <option value="">
+                                    Как в общих настройках (
+                                    {(settings.jvmPreset ?? 'standard') === 'aikar'
+                                      ? 'Оптимизированный для модпаков (Aikar)'
+                                      : (settings.jvmPreset ?? 'standard') === 'zgc'
+                                        ? 'Минимум фризов (ZGC)'
+                                        : 'Стандартный'}
+                                    )
+                                  </option>
+                                  <option value="standard">Стандартный</option>
+                                  <option value="aikar">Оптимизированный для модпаков (Aikar)</option>
+                                  <option value="zgc">Минимум фризов (ZGC, от 8 ГБ ОЗУ)</option>
+                                </select>
+                              </div>
+
+                              <hr className="border-slate-200 dark:border-slate-800" />
+
                               {/* JVM Args */}
                               <div className="space-y-2">
                                 <label className="block text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -1989,7 +2307,10 @@ export function App() {
                           <PackContentManager
                             pack={selected}
                             isBusy={selectedIsBusy}
+                            isRepairing={repairingPackKey === selected.key}
+                            lastRepairResult={lastRepairByPack[selected.key] ?? null}
                             onCheckPack={() => handleCheckPack(selected.key)}
+                            onRepairPack={() => handleRepairPack(selected.key)}
                             onOpenFolder={(sub) => handleOpenFolder(selected.key, sub)}
                             onToast={pushToast}
                           />
@@ -2060,7 +2381,7 @@ export function App() {
 
                     <button
                       type="button"
-                      disabled={selectedIsBusy}
+                      disabled={selectedIsBusy || repairingPackKey === selected.key}
                       onClick={() => void handleCheckPack(selected.key)}
                       title="Проверить целостность файлов сборки"
                       className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
@@ -2068,6 +2389,30 @@ export function App() {
                       <ShieldCheck className="w-3.5 h-3.5" />
                       <span>Проверить</span>
                     </button>
+
+                    {selected.installedVersion && (
+                      <Tooltip
+                        placement="top"
+                        align="right"
+                        content="Мягкий ремонт сборки: перепроверит и восстановит повреждённые файлы без потери настроек, карт и скриншотов."
+                      >
+                        <button
+                          type="button"
+                          disabled={selectedIsBusy || repairingPackKey === selected.key}
+                          onClick={() => void handleRepairPack(selected.key)}
+                          className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                        >
+                          {repairingPackKey === selected.key ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
+                          ) : (
+                            <Wrench className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {repairingPackKey === selected.key ? 'Ремонт…' : 'Починить сборку'}
+                          </span>
+                        </button>
+                      </Tooltip>
+                    )}
 
                     <button
                       type="button"
@@ -2172,6 +2517,13 @@ export function App() {
             }}
           />
         )}
+
+        <CrashReportModal
+          report={activeCrashModal}
+          onClose={() => setActiveCrashModal(null)}
+          onOpenFolder={(packKey, sub) => handleOpenFolder(packKey, sub)}
+          onCopyNotice={() => pushToast('Краш-репорт скопирован в буфер обмена', 'ok')}
+        />
 
         <AuthLoginModal
           open={authModalState.open}

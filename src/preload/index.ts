@@ -36,6 +36,8 @@ const api: AbiApi = {
   getAuthSession: () => ipcRenderer.invoke('auth:getSession'),
   getAuthEndpointStatus: () => ipcRenderer.invoke('auth:getEndpointStatus'),
   probeAuthEndpoint: () => ipcRenderer.invoke('auth:probeEndpoint'),
+  getActiveRoute: () => ipcRenderer.invoke('route:getActive'),
+  getSiteAnnouncement: () => ipcRenderer.invoke('site:announcement'),
   authLogin: (login, password) => ipcRenderer.invoke('auth:login', login, password),
   authValidateOrRefresh: () => ipcRenderer.invoke('auth:validateOrRefresh'),
   authSwitchAccount: (uuid) => ipcRenderer.invoke('auth:switchAccount', uuid),
@@ -53,6 +55,8 @@ const api: AbiApi = {
 
   openInstanceFolder: (packKey, subfolder) => ipcRenderer.invoke('pack:openFolder', packKey, subfolder),
   getLatestCrashReport: (packKey) => ipcRenderer.invoke('pack:latestCrashReport', packKey),
+  getLastCrashReport: (packKey) => ipcRenderer.invoke('pack:lastCrashReport', packKey),
+  repairPack: (packKey) => ipcRenderer.invoke('pack:repair', packKey),
   listPackContent: (packKey) => ipcRenderer.invoke('pack:listContent', packKey),
   togglePackAddon: (packKey, category, fileName) =>
     ipcRenderer.invoke('pack:toggleAddon', packKey, category, fileName),
@@ -79,7 +83,8 @@ const api: AbiApi = {
 
   onProgress: (cb) => subscribe('pack:progress', cb),
   onPackState: (cb) => subscribe('pack:state', cb),
-  onGameEvent: (cb) => subscribe('game:event', cb)
+  onGameEvent: (cb) => subscribe('game:event', cb),
+  onGameCrashed: (cb) => subscribe('abi:game-crashed', cb)
 }
 
 contextBridge.exposeInMainWorld('abi', api)

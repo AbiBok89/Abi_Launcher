@@ -4,6 +4,11 @@ import type { Loader, ServerRef } from './schemas'
 
 export type ThemeSetting = 'system' | 'light' | 'dark'
 export type AfterLaunch = 'keep' | 'minimize' | 'hide' | 'close'
+export type JvmPreset = 'standard' | 'aikar' | 'zgc'
+export type PreferredRoute = 'auto' | 'domain' | 'cloudflare' | 'directIp'
+export type ActiveRouteKind = 'domain' | 'cloudflare' | 'directIp'
+export type CrashDiagnosisCategory = 'oom' | 'opengl' | 'java' | 'mod' | 'disk' | 'unknown'
+export type SiteAnnouncementLevel = 'info' | 'warning' | 'danger'
 
 export interface Settings {
   theme: ThemeSetting
@@ -29,6 +34,12 @@ export interface Settings {
   autoCheckLauncherUpdates: boolean
   /** Разрешить свободное изменение размера окна лаунчера. */
   resizableWindow: boolean
+  /** Пресет флагов JVM (standard / aikar / zgc). */
+  jvmPreset?: JvmPreset | null
+  /** Включить отображение статуса игры в Discord Rich Presence. */
+  discordRpcEnabled?: boolean
+  /** Предпочитаемый маршрут подключения к сайту и API. */
+  preferredRoute?: PreferredRoute | null
   packOverrides: Record<string, PackOverride>
 }
 
@@ -36,6 +47,7 @@ export interface PackOverride {
   memoryMb?: number | null
   javaPath?: string | null
   extraJvmArgs?: string | null
+  jvmPreset?: JvmPreset | null
 }
 
 export interface CustomRepo {
@@ -86,6 +98,8 @@ export interface PackView {
   lastError: UserError | null
   conflicts: ConflictView[]
   warnings: string[]
+  playtimeSeconds?: number
+  lastPlayedAt?: string | null
 }
 
 export interface PackLoadError {
@@ -253,6 +267,38 @@ export interface CrashReportView {
   content: string
 }
 
+export interface SmartCrashReport {
+  packKey: string
+  packName: string
+  exitCode: number | null
+  occurredAt: string
+  diagnosisCategory: CrashDiagnosisCategory
+  diagnosisTitle: string
+  diagnosisAdvice: string
+  crashFilePath: string | null
+  excerpt: string
+  fullReportText: string
+}
+
+export interface ActiveRouteInfo {
+  route: ActiveRouteKind
+  baseUrl: string
+}
+
+export interface RepairPackResult {
+  pack: PackView
+  repairedFiles: number
+  totalChecked: number
+}
+
+export interface SiteAnnouncement {
+  active: boolean
+  level: SiteAnnouncementLevel
+  title: string
+  message: string
+  updatedAt: string
+}
+
 export interface GameEvent {
   packKey: string
   state: 'started' | 'exited'
@@ -304,6 +350,8 @@ export interface PackStateEvent {
   lastError: UserError | null
   conflicts: ConflictView[]
   warnings: string[]
+  playtimeSeconds?: number
+  lastPlayedAt?: string | null
 }
 
 export interface AuthConfig {

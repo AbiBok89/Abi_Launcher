@@ -332,6 +332,22 @@ fn offline_status(error: impl Into<String>) -> ServerStatus {
     }
 }
 
+pub fn is_proxy_offline_stub(version: Option<&str>, motd: Option<&str>, players_online: Option<u32>) -> bool {
+    if players_online.unwrap_or(0) != 0 {
+        return false;
+    }
+    let v = version.unwrap_or("").to_ascii_lowercase();
+    let m = motd.unwrap_or("").to_ascii_lowercase();
+    v.contains("hm proxy")
+        || v.contains("proxy offline")
+        || v.contains("server offline")
+        || m.contains("сервер недоступен")
+        || m.contains("сервер выключен")
+        || m.contains("server is offline")
+        || m.contains("server offline")
+        || m.contains("server unavailable")
+}
+
 #[cfg(windows)]
 async fn resolve_minecraft_srv(host: &str) -> Option<(String, u16)> {
     let name = format!("_minecraft._tcp.{host}");
@@ -483,6 +499,15 @@ pub async fn ping_minecraft_server(
                 .pointer("/players/max")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
+
+            if is_proxy_offline_stub(version.as_deref(), motd.as_deref(), players_online) {
+                let reason = match (&motd, &version) {
+                    (Some(m), Some(v)) => format!("{m} ({v})"),
+                    (Some(m), None) => m.clone(),
+                    _ => "Сервер недоступен (ответ прокси)".to_string(),
+                };
+                return Ok(offline_status(reason));
+            }
 
             return Ok(ServerStatus {
                 online: true,

@@ -1,9 +1,13 @@
-use crate::auth_config::{load_auth_config, AuthConfig, AuthEndpointResolver, AuthEndpointStatus};
+use crate::auth_config::{
+    active_route_from_status, load_auth_config, AuthConfig, AuthEndpointResolver,
+    AuthEndpointStatus,
+};
 use crate::catalog_service::{
     filter_allowed_server, read_installed_pack_version, read_local_servers_dat_allowed,
     save_local_pack_meta, CatalogService, LoadedPackEntry, LocalPackMeta, PackSourceRef,
 };
 use crate::diagnostics::build_diagnostics_report;
+use crate::discord_rpc::DiscordRpcHandle;
 use crate::error::{AppResult, CancelToken, ErrorCode, LauncherError};
 use crate::fsutil::ensure_dir;
 use crate::game_launcher::{find_latest_crash_report, launch_game, YggdrasilLaunchAuth};
@@ -13,16 +17,20 @@ use crate::java_manager::{discover_java_installations, probe_java_executable};
 use crate::log::AppLogger;
 use crate::minecraft_installer::{ensure_minecraft_and_loader, PreparedRuntime};
 use crate::pack_updater::{
-    apply_pack_sync, plan_pack_sync, read_local_manifest, read_pack_state, SyncProgressUpdate,
+    apply_pack_sync, plan_pack_repair, plan_pack_sync, read_local_manifest, read_pack_state,
+    SyncProgressUpdate,
 };
 use crate::paths::{check_relative_path, LAUNCHER_META_DIR};
 use crate::server_ping::{default_pack_server, ping_minecraft_server};
-use crate::storage::{compute_default_memory_mb, total_system_memory_mb, ProfileStore, SettingsStore};
+use crate::storage::{
+    compute_default_memory_mb, total_system_memory_mb, PlaytimeStore, ProfileStore, SettingsStore,
+};
 use crate::types::{
-    AppInfo, CatalogResult, ConflictChoice, CrashReportView, CustomRepo, GameEvent, JavaInfoView,
-    ManifestJson, NewsResult, PackAddonCategory, PackAddonItem, PackAddonSource, PackBackupItem,
-    PackContentView, PackInfoJson, PackStateEvent, PackStatus, PackView, PlayOptions, Profile,
-    ProfilesState, ProgressEvent, ServerStatus, Settings, SettingsPatch, Stage,
+    ActiveRouteInfo, AppInfo, CatalogResult, ConflictChoice, CrashFileReportView, CrashReportView,
+    CustomRepo, GameEvent, JavaInfoView, ManifestJson, NewsResult, PackAddonCategory,
+    PackAddonItem, PackAddonSource, PackBackupItem, PackContentView, PackInfoJson, PackStateEvent,
+    PackStatus, PackView, PlayOptions, Profile, ProfilesState, ProgressEvent, RepairPackResult,
+    ServerStatus, Settings, SettingsPatch, SiteAnnouncement, Stage,
 };
 use crate::yggdrasil_auth::{
     ensure_authlib_injector, AuthSession, AuthState, AuthSwitchResult, YggdrasilAuthStore,
@@ -36,6 +44,7 @@ use tokio::sync::Mutex;
 type ProgressEmitter = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
 type StateEmitter = Arc<dyn Fn(PackStateEvent) + Send + Sync>;
 type GameEmitter = Arc<dyn Fn(GameEvent) + Send + Sync>;
+type CrashEmitter = Arc<dyn Fn(CrashReportView) + Send + Sync>;
 
 struct ActiveOpGuard {
     ops: Arc<StdMutex<HashMap<String, CancelToken>>>,
@@ -58,35 +67,49 @@ pub struct LauncherService {
     log: AppLogger,
     settings_store: Arc<SettingsStore>,
     profile_store: Arc<ProfileStore>,
+    playtime_store: Arc<PlaytimeStore>,
     auth_store: Arc<YggdrasilAuthStore>,
     auth_resolver: Arc<AuthEndpointResolver>,
     catalog: Arc<Mutex<CatalogService>>,
+    discord_rpc: DiscordRpcHandle,
     active_ops: Arc<StdMutex<HashMap<String, CancelToken>>>,
     running_packs: Arc<StdMutex<HashSet<String>>>,
+    last_crash_reports: Arc<StdMutex<HashMap<String, CrashReportView>>>,
     progress_emitter: Arc<StdMutex<Option<ProgressEmitter>>>,
     state_emitter: Arc<StdMutex<Option<StateEmitter>>>,
     game_emitter: Arc<StdMutex<Option<GameEmitter>>>,
+    crash_emitter: Arc<StdMutex<Option<CrashEmitter>>>,
 }
 
 impl LauncherService {
     pub fn new(user_data_dir: PathBuf, launcher_version: String, log: AppLogger) -> Self {
         let http = build_http_client();
         let catalog = CatalogService::new(user_data_dir.clone(), http.clone(), log.clone());
+        let initial_discord = std::fs::read(user_data_dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
+            .map(|s| s.discord_rpc_enabled)
+            .unwrap_or(true);
+        let discord_rpc = DiscordRpcHandle::spawn(log.clone(), initial_discord);
         Self {
             settings_store: Arc::new(SettingsStore::new(user_data_dir.clone())),
             profile_store: Arc::new(ProfileStore::new(user_data_dir.clone())),
+            playtime_store: Arc::new(PlaytimeStore::new(user_data_dir.clone())),
             auth_store: Arc::new(YggdrasilAuthStore::new(user_data_dir.clone())),
             auth_resolver: Arc::new(AuthEndpointResolver::new(http.clone(), log.clone())),
             catalog: Arc::new(Mutex::new(catalog)),
+            discord_rpc,
             user_data_dir,
             launcher_version,
             http,
             log,
             active_ops: Arc::new(StdMutex::new(HashMap::new())),
             running_packs: Arc::new(StdMutex::new(HashSet::new())),
+            last_crash_reports: Arc::new(StdMutex::new(HashMap::new())),
             progress_emitter: Arc::new(StdMutex::new(None)),
             state_emitter: Arc::new(StdMutex::new(None)),
             game_emitter: Arc::new(StdMutex::new(None)),
+            crash_emitter: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -126,6 +149,23 @@ impl LauncherService {
     {
         if let Ok(mut g) = self.game_emitter.lock() {
             *g = Some(Arc::new(f));
+        }
+    }
+
+    pub fn set_crash_emitter<F>(&self, f: F)
+    where
+        F: Fn(CrashReportView) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.crash_emitter.lock() {
+            *g = Some(Arc::new(f));
+        }
+    }
+
+    fn emit_crash(&self, ev: CrashReportView) {
+        if let Ok(g) = self.crash_emitter.lock() {
+            if let Some(ref f) = *g {
+                f(ev);
+            }
         }
     }
 
@@ -236,7 +276,30 @@ impl LauncherService {
     }
 
     pub async fn update_settings(&self, patch: SettingsPatch) -> AppResult<Settings> {
-        self.settings_store.update(patch).await
+        let route_changed = patch.preferred_route.is_some();
+        let discord_changed = patch.discord_rpc_enabled;
+        let updated = self.settings_store.update(patch).await?;
+        if route_changed {
+            self.auth_resolver.invalidate().await;
+        }
+        if discord_changed.is_some() {
+            self.discord_rpc.set_enabled(updated.discord_rpc_enabled);
+            if updated.discord_rpc_enabled {
+                let any_running = self.running_packs.lock().is_ok_and(|g| !g.is_empty());
+                if !any_running {
+                    self.discord_rpc.set_launcher_idle();
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn preferred_route(&self) -> Option<String> {
+        self.settings_store
+            .load()
+            .await
+            .ok()
+            .and_then(|s| s.preferred_route)
     }
 
     pub async fn get_auth_config(&self) -> AuthConfig {
@@ -245,12 +308,32 @@ impl LauncherService {
 
     pub async fn get_auth_endpoint_status(&self) -> AuthEndpointStatus {
         let cfg = load_auth_config(&self.user_data_dir).await;
-        self.auth_resolver.current_status(&cfg).await
+        let pref = self.preferred_route().await;
+        self.auth_resolver
+            .current_status_with_preference(&cfg, pref.as_deref())
+            .await
     }
 
     pub async fn probe_auth_endpoint(&self) -> AuthEndpointStatus {
         let cfg = load_auth_config(&self.user_data_dir).await;
-        self.auth_resolver.resolve(&cfg, true).await.status
+        let pref = self.preferred_route().await;
+        self.auth_resolver
+            .resolve_with_preference(&cfg, pref.as_deref(), true)
+            .await
+            .status
+    }
+
+    pub async fn get_active_route(&self) -> ActiveRouteInfo {
+        let status = self.get_auth_endpoint_status().await;
+        active_route_from_status(&status)
+    }
+
+    pub async fn get_site_announcement(&self) -> Option<SiteAnnouncement> {
+        let cfg = load_auth_config(&self.user_data_dir).await;
+        let pref = self.preferred_route().await;
+        self.auth_resolver
+            .fetch_site_announcement(&cfg, pref.as_deref())
+            .await
     }
 
     pub async fn get_auth_state(&self) -> AuthState {
@@ -263,27 +346,33 @@ impl LauncherService {
 
     pub async fn auth_login(&self, login: &str, password: &str) -> AppResult<AuthState> {
         let cfg = load_auth_config(&self.user_data_dir).await;
-        self.auth_store.login(&self.auth_resolver, &cfg, login, password).await
+        let pref = self.preferred_route().await;
+        self.auth_store
+            .login_with_route(&self.auth_resolver, &cfg, pref.as_deref(), login, password)
+            .await
     }
 
     pub async fn auth_validate_or_refresh(&self) -> AppResult<AuthState> {
         let cfg = load_auth_config(&self.user_data_dir).await;
+        let pref = self.preferred_route().await;
         self.auth_store
-            .validate_or_refresh(&self.auth_resolver, &cfg)
+            .validate_or_refresh_with_route(&self.auth_resolver, &cfg, pref.as_deref())
             .await
     }
 
     pub async fn auth_switch_account(&self, uuid: &str) -> AppResult<AuthSwitchResult> {
         let cfg = load_auth_config(&self.user_data_dir).await;
+        let pref = self.preferred_route().await;
         self.auth_store
-            .switch_account(&self.auth_resolver, &cfg, uuid)
+            .switch_account_with_route(&self.auth_resolver, &cfg, pref.as_deref(), uuid)
             .await
     }
 
     pub async fn auth_logout(&self, uuid: Option<&str>) -> AppResult<AuthState> {
         let cfg = load_auth_config(&self.user_data_dir).await;
+        let pref = self.preferred_route().await;
         self.auth_store
-            .logout(&self.auth_resolver, &cfg, uuid)
+            .logout_with_route(&self.auth_resolver, &cfg, pref.as_deref(), uuid)
             .await
     }
 
@@ -310,6 +399,7 @@ impl LauncherService {
     pub async fn load_catalog(&self) -> AppResult<CatalogResult> {
         let settings = self.settings_store.load().await?;
         let cancel = CancelToken::new();
+        let playtime_map = self.playtime_store.get_all().await;
         let mut cat = self.catalog.lock().await;
         let mut res = cat.load_catalog(&settings, &cancel).await?;
 
@@ -321,6 +411,14 @@ impl LauncherService {
         for p in &mut res.packs {
             if running_snap.contains(&p.key) {
                 p.status = PackStatus::Running;
+            }
+            if let Some(pt) = playtime_map.get(&p.key) {
+                p.playtime_seconds = pt.playtime_seconds;
+                p.last_played_at = pt.last_played_at.clone();
+            }
+            if let Some(entry) = cat.get_entry_mut(&p.key) {
+                entry.view.playtime_seconds = p.playtime_seconds;
+                entry.view.last_played_at = p.last_played_at.clone();
             }
         }
         Ok(res)
@@ -341,20 +439,8 @@ impl LauncherService {
         repos.push(parsed);
         self.settings_store
             .update(SettingsPatch {
-                theme: None,
-                install_dir: None,
-                catalog_url: None,
                 custom_repos: Some(repos),
-                default_memory_mb: None,
-                java_path: None,
-                resolution: None,
-                after_launch: None,
-                full_verify_on_launch: None,
-                auto_join_server: None,
-                extra_jvm_args: None,
-                auto_check_launcher_updates: None,
-                resizable_window: None,
-                pack_overrides: None,
+                ..Default::default()
             })
             .await
     }
@@ -368,20 +454,8 @@ impl LauncherService {
             .collect();
         self.settings_store
             .update(SettingsPatch {
-                theme: None,
-                install_dir: None,
-                catalog_url: None,
                 custom_repos: Some(repos),
-                default_memory_mb: None,
-                java_path: None,
-                resolution: None,
-                after_launch: None,
-                full_verify_on_launch: None,
-                auto_join_server: None,
-                extra_jvm_args: None,
-                auto_check_launcher_updates: None,
-                resizable_window: None,
-                pack_overrides: None,
+                ..Default::default()
             })
             .await
     }
@@ -427,6 +501,8 @@ impl LauncherService {
             last_error: view.last_error.clone(),
             conflicts: view.conflicts.clone(),
             warnings: view.warnings.clone(),
+            playtime_seconds: view.playtime_seconds,
+            last_played_at: view.last_played_at.clone(),
         });
     }
 
@@ -526,6 +602,9 @@ impl LauncherService {
             view.installed_version = installed_version.clone();
             view.conflicts = plan.conflicts;
             view.warnings = plan.warnings;
+            let pt = self.playtime_store.get(pack_key).await;
+            view.playtime_seconds = pt.playtime_seconds;
+            view.last_played_at = pt.last_played_at;
             view.status = if !view.conflicts.is_empty() {
                 PackStatus::Conflict
             } else if installed_version.is_none() {
@@ -879,9 +958,142 @@ impl LauncherService {
         view.version = pack_info.version.clone();
         view.server = resolved_srv;
         view.installed_version = Some(manifest.version.clone());
+        let pt = self.playtime_store.get(pack_key).await;
+        view.playtime_seconds = pt.playtime_seconds;
+        view.last_played_at = pt.last_played_at;
         view.conflicts.clear();
         view.status = PackStatus::Ready;
         Ok((view, pack_info, manifest, rt, instance_dir))
+    }
+
+    pub async fn repair_pack(&self, pack_key: &str) -> AppResult<RepairPackResult> {
+        let (cancel, _guard) = self.acquire_op(pack_key)?;
+        let entry = self.get_loaded_entry(pack_key).await?;
+        let settings = self.settings_store.load().await?;
+        let instance_dir = self.instance_dir_for_pack(pack_key).await?;
+        let install_dir = PathBuf::from(&settings.install_dir);
+
+        let mut view = entry.view.clone();
+        let prev_pt = self.playtime_store.get(pack_key).await;
+        view.playtime_seconds = prev_pt.playtime_seconds;
+        view.last_played_at = prev_pt.last_played_at;
+        view.status = PackStatus::Checking;
+        view.last_error = None;
+        self.emit_pack_state(&view).await;
+
+        self.emit_progress(ProgressEvent {
+            pack_key: pack_key.to_string(),
+            operation: "verify".to_string(),
+            stage: Stage::Verify,
+            label: "Загрузка манифеста для проверки целостности...".to_string(),
+            bytes_done: 0,
+            bytes_total: 0,
+            files_done: 0,
+            files_total: 0,
+            speed: 0,
+            cancellable: true,
+        });
+
+        let res: AppResult<RepairPackResult> = async {
+            let fetched = {
+                let cat = self.catalog.lock().await;
+                cat.fetch_pack_and_manifest(&entry.source_ref, &cancel).await
+            };
+            let manifest = match fetched {
+                Ok((_, m)) => m,
+                Err(err) => {
+                    if let Some(local_m) = read_local_manifest(&instance_dir).await {
+                        self.log.warn(
+                            "repair",
+                            format!("Используется локальный манифест для ремонта {pack_key}: {err}"),
+                        );
+                        local_m
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
+
+            let sync_cb = self.make_sync_progress_cb(pack_key, "verify", true);
+            let plan = plan_pack_repair(&instance_dir, &manifest, &cancel, sync_cb).await?;
+            let total_checked = manifest.files.len();
+            let repaired_files = plan.to_download.len();
+
+            if repaired_files > 0 || read_pack_state(&instance_dir).await.is_none() {
+                view.status = PackStatus::Downloading;
+                self.emit_pack_state(&view).await;
+                let apply_cb = self.make_sync_progress_cb(pack_key, "verify", true);
+                let _ = apply_pack_sync(
+                    &self.http,
+                    &self.log,
+                    &instance_dir,
+                    &manifest,
+                    plan,
+                    &HashMap::new(),
+                    &cancel,
+                    apply_cb,
+                )
+                .await?;
+            }
+
+            let custom_java = settings
+                .pack_overrides
+                .get(pack_key)
+                .and_then(|o| o.java_path.as_deref())
+                .or(settings.java_path.as_deref());
+            let rt_cb = self.make_runtime_progress_cb(pack_key, "verify", true);
+            let _rt = ensure_minecraft_and_loader(
+                &self.http,
+                &self.log,
+                &install_dir,
+                &instance_dir,
+                &manifest,
+                custom_java,
+                true,
+                &cancel,
+                rt_cb,
+            )
+            .await?;
+
+            view.installed_version = Some(manifest.version.clone());
+            view.conflicts.clear();
+            view.status = PackStatus::Ready;
+            self.log.info(
+                "repair",
+                format!(
+                    "Мягкий ремонт {pack_key} завершён: проверено {total_checked}, восстановлено {repaired_files}"
+                ),
+            );
+            Ok(RepairPackResult {
+                pack: view.clone(),
+                repaired_files,
+                total_checked,
+            })
+        }
+        .await;
+
+        match res {
+            Ok(out) => {
+                self.emit_pack_state(&out.pack).await;
+                Ok(out)
+            }
+            Err(e) => {
+                if !e.is_cancelled() {
+                    view.status = PackStatus::Error;
+                    view.last_error = Some(e.to_user_error());
+                } else {
+                    view.installed_version =
+                        read_installed_pack_version(&settings.install_dir, pack_key).await;
+                    view.status = if view.installed_version.is_some() {
+                        PackStatus::Ready
+                    } else {
+                        PackStatus::NotInstalled
+                    };
+                }
+                self.emit_pack_state(&view).await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn install_pack(
@@ -934,9 +1146,10 @@ impl LauncherService {
     pub async fn play_pack(&self, pack_key: &str, options: PlayOptions) -> AppResult<PackView> {
         let (cancel, _guard) = self.acquire_op(pack_key)?;
         let auth_cfg = load_auth_config(&self.user_data_dir).await;
+        let pref_route = self.preferred_route().await;
         let auth_state = self
             .auth_store
-            .validate_or_refresh(&self.auth_resolver, &auth_cfg)
+            .validate_or_refresh_with_route(&self.auth_resolver, &auth_cfg, pref_route.as_deref())
             .await?;
         let Some(session) = auth_state
             .active_session()
@@ -1008,6 +1221,11 @@ impl LauncherService {
                 (!settings.extra_jvm_args.trim().is_empty()).then_some(settings.extra_jvm_args.as_str())
             });
 
+        let jvm_preset = ov
+            .and_then(|o| o.jvm_preset.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.jvm_preset.as_deref().filter(|s| !s.trim().is_empty()));
+
         let auto_join = options.join_server.unwrap_or(settings.auto_join_server);
 
         view.status = PackStatus::Launching;
@@ -1025,7 +1243,10 @@ impl LauncherService {
             cancellable: false,
         });
 
-        let ep = self.auth_resolver.resolve(&auth_cfg, false).await;
+        let ep = self
+            .auth_resolver
+            .resolve_with_preference(&auth_cfg, pref_route.as_deref(), false)
+            .await;
         let agent_path = ensure_authlib_injector(
             &ep,
             &self.http,
@@ -1041,41 +1262,89 @@ impl LauncherService {
             yggdrasil_url: &ep.status.active_yggdrasil_url,
         });
 
-        let this = self.clone();
-        let key_for_ev = pack_key.to_string();
-        let view_template = view.clone();
+        let this_start = self.clone();
+        let key_start = pack_key.to_string();
+        let pack_name_start = view.name.clone();
+        let mut start_view = view.clone();
+
+        let this_exit = self.clone();
+        let key_exit = pack_key.to_string();
+        let exit_view_template = view.clone();
 
         if let Err(e) = launch_game(
             &self.log,
             pack_key,
+            &view.name,
             &runtime,
             &instance_dir,
             &profile,
             memory_mb,
             &settings.resolution,
             extra_jvm,
+            jvm_preset,
             pack_info.server.as_ref(),
             auto_join,
             &self.launcher_version,
             yggdrasil_auth,
-            move |ev| {
-                let mut next_view = view_template.clone();
-                if ev.state == "started" {
-                    if let Ok(mut rp) = this.running_packs.lock() {
-                        rp.insert(key_for_ev.clone());
-                    }
-                    next_view.status = PackStatus::Running;
-                } else if ev.state == "exited" {
-                    if let Ok(mut rp) = this.running_packs.lock() {
-                        rp.remove(&key_for_ev);
-                    }
-                    next_view.status = PackStatus::Ready;
+            move || {
+                if let Ok(mut rp) = this_start.running_packs.lock() {
+                    rp.insert(key_start.clone());
                 }
-                let this2 = this.clone();
-                let ev_clone = ev.clone();
+                if let Ok(mut crashes) = this_start.last_crash_reports.lock() {
+                    crashes.remove(&key_start);
+                }
+                this_start.discord_rpc.set_playing(pack_name_start);
+                start_view.status = PackStatus::Running;
+                let this2 = this_start.clone();
+                let ev = GameEvent {
+                    pack_key: key_start,
+                    state: "started".to_string(),
+                    exit_code: None,
+                    crash_report: None,
+                    crash_report_path: None,
+                };
                 tokio::spawn(async move {
+                    this2.emit_pack_state(&start_view).await;
+                    this2.emit_game(ev);
+                });
+            },
+            move |report| {
+                let any_still_running = if let Ok(mut rp) = this_exit.running_packs.lock() {
+                    rp.remove(&key_exit);
+                    !rp.is_empty()
+                } else {
+                    false
+                };
+                if !any_still_running {
+                    this_exit.discord_rpc.set_launcher_idle();
+                }
+
+                let mut next_view = exit_view_template;
+                next_view.status = PackStatus::Ready;
+                let this2 = this_exit.clone();
+                tokio::spawn(async move {
+                    if let Ok(updated_pt) = this2
+                        .playtime_store
+                        .record_session(&report.pack_key, report.duration_seconds, report.started_at_iso)
+                        .await
+                    {
+                        next_view.playtime_seconds = updated_pt.playtime_seconds;
+                        next_view.last_played_at = updated_pt.last_played_at;
+                    }
+                    if let Some(smart) = report.smart_crash {
+                        if let Ok(mut crashes) = this2.last_crash_reports.lock() {
+                            crashes.insert(report.pack_key.clone(), smart.clone());
+                        }
+                        this2.emit_crash(smart);
+                    }
                     this2.emit_pack_state(&next_view).await;
-                    this2.emit_game(ev_clone);
+                    this2.emit_game(GameEvent {
+                        pack_key: report.pack_key,
+                        state: "exited".to_string(),
+                        exit_code: report.exit_code,
+                        crash_report: report.legacy_crash_report,
+                        crash_report_path: report.legacy_crash_report_path,
+                    });
                 });
             },
         )
@@ -1110,9 +1379,16 @@ impl LauncherService {
         cat.load_news(&cancel).await
     }
 
-    pub async fn get_latest_crash_report(&self, pack_key: &str) -> AppResult<Option<CrashReportView>> {
+    pub async fn get_latest_crash_report(&self, pack_key: &str) -> AppResult<Option<CrashFileReportView>> {
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
         Ok(find_latest_crash_report(&instance_dir, None).await)
+    }
+
+    pub fn get_last_crash_report(&self, pack_key: &str) -> Option<CrashReportView> {
+        self.last_crash_reports
+            .lock()
+            .ok()
+            .and_then(|g| g.get(pack_key).cloned())
     }
 
     fn addon_folder_name(category: PackAddonCategory) -> &'static str {

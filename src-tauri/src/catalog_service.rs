@@ -564,6 +564,8 @@ impl CatalogService {
                             last_error: None,
                             conflicts: Vec::new(),
                             warnings: Vec::new(),
+                            playtime_seconds: 0,
+                            last_played_at: None,
                         };
 
                         if installed_version.is_some() {
@@ -1191,6 +1193,8 @@ async fn scan_local_installed_packs(install_dir: &str) -> Vec<LoadedPackEntry> {
             last_error: None,
             conflicts: Vec::new(),
             warnings: Vec::new(),
+            playtime_seconds: 0,
+            last_played_at: None,
         };
         out.push(LoadedPackEntry {
             view,

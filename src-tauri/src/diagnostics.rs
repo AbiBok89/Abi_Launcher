@@ -22,6 +22,7 @@ pub fn build_diagnostics_report(
                     "memoryMb": v.memory_mb,
                     "javaPath": v.java_path.as_ref().map(|p| log.redact(p)),
                     "extraJvmArgs": v.extra_jvm_args.as_ref().map(|a| log.redact(a)),
+                    "jvmPreset": v.jvm_preset,
                 }),
             )
         })
@@ -40,6 +41,9 @@ pub fn build_diagnostics_report(
         "autoJoinServer": settings.auto_join_server,
         "extraJvmArgs": log.redact(&settings.extra_jvm_args),
         "autoCheckLauncherUpdates": settings.auto_check_launcher_updates,
+        "jvmPreset": settings.jvm_preset,
+        "discordRpcEnabled": settings.discord_rpc_enabled,
+        "preferredRoute": settings.preferred_route,
         "packOverrides": overrides,
     });
 
@@ -70,6 +74,8 @@ pub fn build_diagnostics_report(
                 "status": p.status,
                 "conflictsCount": p.conflicts.len(),
                 "warnings": p.warnings,
+                "playtimeSeconds": p.playtime_seconds,
+                "lastPlayedAt": p.last_played_at,
                 "lastError": p.last_error.as_ref().map(|e| json!({
                     "code": e.code,
                     "title": e.title,

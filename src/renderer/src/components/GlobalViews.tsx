@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileArchive,
   FolderOpen,
+  Globe,
   Monitor,
   Moon,
   Play,
@@ -20,11 +21,14 @@ import {
   X
 } from 'lucide-react'
 import type {
+  ActiveRouteInfo,
   AfterLaunch,
   AppInfo,
   JavaInfoView,
+  JvmPreset,
   LauncherUpdateState,
   PackView,
+  PreferredRoute,
   ServerStatus,
   Settings,
   ThemeSetting
@@ -227,6 +231,9 @@ interface GlobalSettingsViewProps {
   packs: PackView[]
   javaList: JavaInfoView[]
   updateState: LauncherUpdateState | null
+  activeRoute: ActiveRouteInfo | null
+  checkingRoute: boolean
+  onRefreshRoute: () => Promise<void>
   onUpdateSettings: (patch: Partial<Settings>) => Promise<void>
   onPickDirectory: () => Promise<void>
   onPickJava: () => Promise<string | null>
@@ -251,6 +258,9 @@ export function GlobalSettingsView({
   packs,
   javaList,
   updateState,
+  activeRoute,
+  checkingRoute,
+  onRefreshRoute,
   onUpdateSettings,
   onPickDirectory,
   onPickJava,
@@ -588,6 +598,110 @@ export function GlobalSettingsView({
               только при выходе новой версии)
             </span>
           </label>
+          <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.discordRpcEnabled ?? true}
+              onChange={(e) =>
+                void runAction(
+                  () => onUpdateSettings({ discordRpcEnabled: e.target.checked }),
+                  e.target.checked ? 'Discord Rich Presence включён' : 'Discord Rich Presence выключен'
+                )
+              }
+              className="accent-emerald-600 dark:accent-emerald-500"
+            />
+            <span>Discord Rich Presence (показывать статус лаунчера и текущей сборки в Discord)</span>
+          </label>
+        </div>
+      </section>
+
+      <hr className="border-slate-200 dark:border-slate-800" />
+
+      {/* Network Route & Mirror Selection */}
+      <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Globe className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>Подключение к сервисам и зеркало</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Маршрут авторизации, обновлений профиля и объявлений сайта.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={checkingRoute}
+            onClick={() => void runAction(() => onRefreshRoute())}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${checkingRoute ? 'animate-spin' : ''}`} />
+            <span>Проверить маршрут</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-end">
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Активный маршрут сейчас
+            </div>
+            <div className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 min-w-0 font-semibold text-slate-900 dark:text-slate-100">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    !activeRoute
+                      ? 'bg-slate-400'
+                      : activeRoute.route === 'domain'
+                        ? 'bg-emerald-500'
+                        : activeRoute.route === 'cloudflare'
+                          ? 'bg-sky-500'
+                          : 'bg-amber-500'
+                  }`}
+                />
+                <span className="truncate">
+                  {!activeRoute
+                    ? 'Определяется…'
+                    : activeRoute.route === 'domain'
+                      ? 'abiclub.of.by'
+                      : activeRoute.route === 'cloudflare'
+                        ? 'eu.abiclub.of.by'
+                        : 'Прямой IP'}
+                </span>
+              </span>
+              {activeRoute?.baseUrl && (
+                <span className="font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {activeRoute.baseUrl.replace(/^https?:\/\//, '')}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label
+              htmlFor="preferred-route-select"
+              className="block text-xs font-medium text-slate-600 dark:text-slate-400"
+            >
+              Выбор зеркала
+            </label>
+            <select
+              id="preferred-route-select"
+              value={settings.preferredRoute ?? 'auto'}
+              onChange={(e) => {
+                const nextRoute = e.target.value as PreferredRoute
+                void runAction(async () => {
+                  await onUpdateSettings({ preferredRoute: nextRoute })
+                  await onRefreshRoute()
+                }, 'Маршрут подключения обновлён')
+              }}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            >
+              <option value="auto">Авто (abiclub.of.by → EU-зеркало → Прямой IP)</option>
+              <option value="domain">Основной (abiclub.of.by)</option>
+              <option value="cloudflare">EU-зеркало (eu.abiclub.of.by)</option>
+              <option value="directIp">Прямой IP</option>
+            </select>
+          </div>
         </div>
       </section>
 
@@ -755,11 +869,44 @@ export function GlobalSettingsView({
           </div>
         </div>
 
-        {/* Global JVM Args */}
-        <div className="space-y-2">
-          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-            Дополнительные JVM-аргументы по умолчанию
-          </label>
+        {/* Global JVM Preset & Args */}
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <label
+              htmlFor="global-jvm-preset"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              Пресет флагов JVM по умолчанию
+            </label>
+            <select
+              id="global-jvm-preset"
+              value={settings.jvmPreset ?? 'standard'}
+              onChange={(e) => {
+                const preset = e.target.value as JvmPreset
+                void runAction(
+                  () => onUpdateSettings({ jvmPreset: preset }),
+                  'Пресет JVM-флагов сохранён'
+                )
+              }}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            >
+              <option value="standard">Стандартный</option>
+              <option value="aikar">Оптимизированный для модпаков (Aikar)</option>
+              <option value="zgc">Минимум фризов (ZGC, от 8 ГБ ОЗУ)</option>
+            </select>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {(settings.jvmPreset ?? 'standard') === 'aikar'
+                ? 'Флаги Aikar (G1GC) уменьшают подвисания при сборке мусора в тяжёлых модпаках.'
+                : (settings.jvmPreset ?? 'standard') === 'zgc'
+                  ? 'Поколенческий ZGC минимизирует микрофризы (рекомендуется от 8 ГБ ОЗУ и Java 21+).'
+                  : 'Базовые флаги запуска без агрессивной настройки сборщика мусора.'}
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Дополнительные JVM-аргументы по умолчанию
+            </label>
           <div className="flex items-center gap-2">
             <input
               type="text"
@@ -793,6 +940,7 @@ export function GlobalSettingsView({
                 {preset.label}
               </button>
             ))}
+          </div>
           </div>
         </div>
       </section>
