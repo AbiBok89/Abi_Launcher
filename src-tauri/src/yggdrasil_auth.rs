@@ -629,7 +629,7 @@ pub async fn ensure_authlib_injector(
         }
     }
 
-    // 3. Проверяем уже скачанный authlib-injector.jar
+    // 3. Проверяем уже скачанный authlib-injector.jar (только при наличии SHA-256)
     if jar_path.is_file() {
         if let Some(ref exp) = expected_sha {
             if let Some(actual) = sha256_file_hex(&jar_path).await {
@@ -637,8 +637,6 @@ pub async fn ensure_authlib_injector(
                     return Ok(jar_path);
                 }
             }
-        } else {
-            return Ok(jar_path);
         }
     }
 
@@ -647,6 +645,23 @@ pub async fn ensure_authlib_injector(
             ErrorCode::DownloadFailed,
             "Не удалось получить authlib-injector.jar",
             "Ни сайт авторизации, ни зеркало authlib-injector.yushi.moe не ответили.",
+        ));
+    };
+
+    let is_local_http = dl_url.starts_with("http://localhost") || dl_url.starts_with("http://127.0.0.1");
+    if !dl_url.starts_with("https://") && !is_local_http {
+        return Err(LauncherError::new(
+            ErrorCode::Integrity,
+            "Небезопасный URL для authlib-injector",
+            format!("Загрузка authlib-injector разрешена только по HTTPS: {dl_url}"),
+        ));
+    }
+
+    let Some(exp) = expected_sha else {
+        return Err(LauncherError::new(
+            ErrorCode::Integrity,
+            "Отсутствует SHA-256 для authlib-injector",
+            "Сервер не предоставил контрольную сумму SHA-256 для проверки целостности.",
         ));
     };
 
@@ -675,17 +690,15 @@ pub async fn ensure_authlib_injector(
         )
     })?;
 
-    if let Some(ref exp) = expected_sha {
-        let mut h = Sha256::new();
-        h.update(&bytes);
-        let actual = hex::encode(h.finalize());
-        if !actual.eq_ignore_ascii_case(exp) {
-            return Err(LauncherError::new(
-                ErrorCode::Integrity,
-                "Ошибка контрольной суммы authlib-injector",
-                format!("Ожидалось {exp}, получено {actual}"),
-            ));
-        }
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    let actual = hex::encode(h.finalize());
+    if !actual.eq_ignore_ascii_case(&exp) {
+        return Err(LauncherError::new(
+            ErrorCode::Integrity,
+            "Ошибка контрольной суммы authlib-injector",
+            format!("Ожидалось {exp}, получено {actual}"),
+        ));
     }
 
     let tmp_path = shared_dir.join("authlib-injector.jar.part");

@@ -345,6 +345,7 @@ pub async fn extract_archive_safe(
                 }
             }
             ArchiveFormat::TarGz => {
+                let real_root = fs::canonicalize(&dest_dir)?;
                 let file = File::open(&archive_path)?;
                 let gz = GzDecoder::new(file);
                 let mut tar = Archive::new(gz);
@@ -379,6 +380,14 @@ pub async fn extract_archive_safe(
                     } else if entry_type.is_file() {
                         if let Some(p) = target.parent() {
                             fs::create_dir_all(p)?;
+                            let real_p = fs::canonicalize(p)?;
+                            if real_p != real_root && !real_p.starts_with(&real_root) {
+                                return Err(LauncherError::new(
+                                    ErrorCode::Filesystem,
+                                    "Небезопасная ссылка",
+                                    p.display().to_string(),
+                                ));
+                            }
                         }
                         let mut out = File::create(&target)?;
                         std::io::copy(&mut entry, &mut out)?;

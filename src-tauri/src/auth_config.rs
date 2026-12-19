@@ -334,16 +334,14 @@ impl AuthEndpointResolver {
             Ok(c) => c,
             Err(e) => return Some(Err(format!("IP TLS build: {e}"))),
         };
-        let http_site = format!("http://{ip}");
-        let http_ygg = format!("{http_site}/api/yggdrasil");
         Some(
             probe_yggdrasil(&pinned_client, &cfg.yggdrasil_url)
                 .await
                 .map(|()| ResolvedAuthEndpoint {
                     status: AuthEndpointStatus {
                         mode: AuthConnectionMode::DirectIpTls,
-                        active_site_url: http_site,
-                        active_yggdrasil_url: http_ygg,
+                        active_site_url: cfg.site_url.clone(),
+                        active_yggdrasil_url: cfg.yggdrasil_url.clone(),
                         primary_site_url: cfg.site_url.clone(),
                         fallback_ip: fallback_ip_str.clone(),
                         proxy_site_url: proxy_site.clone(),
@@ -386,6 +384,7 @@ impl AuthEndpointResolver {
         )
     }
 
+    #[allow(dead_code)]
     async fn try_direct_http(
         &self,
         cfg: &AuthConfig,
@@ -451,24 +450,9 @@ impl AuthEndpointResolver {
                         Err(e) => combined_errors.push(e),
                     }
                 }
-                if let Some(res) = self.try_direct_http(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
-                    match res {
-                        Ok(mut ep) => {
-                            ep.status.last_error = Some(combined_errors.join("; "));
-                            return (ep, true);
-                        }
-                        Err(e) => combined_errors.push(e),
-                    }
-                }
             }
             Some("directIp") => {
                 if let Some(res) = self.try_direct_tls(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
-                    match res {
-                        Ok(ep) => return (ep, true),
-                        Err(e) => combined_errors.push(e),
-                    }
-                }
-                if let Some(res) = self.try_direct_http(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
                     match res {
                         Ok(ep) => return (ep, true),
                         Err(e) => combined_errors.push(e),
@@ -516,15 +500,6 @@ impl AuthEndpointResolver {
                 }
                 if let Some(Err(e)) = cf_opt {
                     combined_errors.push(e);
-                }
-                if let Some(res) = self.try_direct_http(cfg, fallback_ip, &fallback_ip_str, &proxy_site).await {
-                    match res {
-                        Ok(mut ep) => {
-                            ep.status.last_error = Some(domain_err);
-                            return (ep, true);
-                        }
-                        Err(e) => combined_errors.push(e),
-                    }
                 }
             }
         }

@@ -38,8 +38,10 @@ impl AppLogger {
         }
         redactions.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-        let token_re = Regex::new(r#"(?i)(access[_-]?token|authorization|token)(["'=:\s]+)([^\s"',]+)"#)
-            .expect("valid token regex");
+        let token_re = Regex::new(
+            r#"(?i)(access[_-]?token|client[_-]?token|authorization|token|session)(["'=:\s]+)([^\s"',]+)"#,
+        )
+        .expect("valid token regex");
 
         Self {
             inner: Arc::new(Mutex::new(LogInner {

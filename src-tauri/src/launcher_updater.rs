@@ -202,14 +202,14 @@ async fn file_exists_valid(path: &Path, expected_size: u64, sha256: Option<&str>
     if !meta.is_file() || meta.len() != expected_size {
         return false;
     }
-    if let Some(expected) = sha256 {
-        let tok = CancelToken::new();
-        if let Ok(actual) = hash_file(path, ChecksumAlgo::Sha256, &tok).await {
-            return actual.eq_ignore_ascii_case(expected);
-        }
+    let Some(expected) = sha256 else {
         return false;
+    };
+    let tok = CancelToken::new();
+    if let Ok(actual) = hash_file(path, ChecksumAlgo::Sha256, &tok).await {
+        return actual.eq_ignore_ascii_case(expected);
     }
-    true
+    false
 }
 
 type StateEmitter = Arc<dyn Fn(LauncherUpdateState) + Send + Sync>;
@@ -561,6 +561,13 @@ impl LauncherUpdater {
         let latest_version = st.latest_version.ok_or_else(|| {
             LauncherError::new(ErrorCode::DownloadFailed, "Версия неизвестна", "Проверьте обновления повторно.")
         })?;
+        if asset.sha256.is_none() {
+            return Err(LauncherError::new(
+                ErrorCode::Integrity,
+                "Отсутствует SHA-256 обновления",
+                "Релиз GitHub не содержит контрольную сумму SHA-256 (digest) для проверки файла.",
+            ));
+        }
 
         let dest = self.target_download_path(&latest_version, &asset.name)?;
         if file_exists_valid(&dest, asset.size, asset.sha256.as_deref()).await {
