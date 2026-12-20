@@ -28,8 +28,8 @@ function preview(items){
   replaced:['mods/jei.jar','mods/jade.jar','mods/gregtech.jar','shaderpacks/Example.zip'],
   removed:['mods/legacy.jar'],backups:['mods/jade.jar'],kept:[]
  })
- const api={playStats:()=>[12600,35400,12],transfer:()=>true,libraryStatus:()=>cfg.installDir,confirmUpdate:()=>{previewHandler?.(null);return true},getAppInfo:()=>({version:'0.6.0',platform:'win32',arch:'x64',totalMemoryMb:16384}),getSettings:()=>cfg,updateSettings:patch=>Object.assign(cfg,patch),
- getSystemTheme:()=>'dark',getLogs:()=>[],getLauncherUpdateState:()=>({phase:'up-to-date',currentVersion:'0.6.0'}),
+ const api={playStats:()=>[12600,35400,12],transfer:()=>true,libraryStatus:()=>cfg.installDir,confirmUpdate:()=>{previewHandler?.(null);return true},getAppInfo:()=>({version:'0.6.1',platform:'win32',arch:'x64',totalMemoryMb:16384}),getSettings:()=>cfg,updateSettings:patch=>Object.assign(cfg,patch),
+ getSystemTheme:()=>'dark',getLogs:()=>[],getLauncherUpdateState:()=>({phase:'up-to-date',currentVersion:'0.6.1'}),
  authValidateOrRefresh:()=>acct,getAuthConfig:()=>({siteUrl:'https://abiclub.of.by'}),getAuthState:()=>acct,
  getAuthEndpointStatus:()=>null,getSiteAnnouncement:()=>null,getActiveRoute:()=>null,getLastCrashReport:()=>null,
  loadCatalog:()=>({packs,errors:[],fromCache:false,catalogError:null}),loadNews:()=>({items:items.flatMap(i=>i.news),errors:[]}),pingServer:()=>({online:true,playersOnline:12,playersMax:50,latencyMs:38}),listJava:()=>[],listPackContent:()=>content,

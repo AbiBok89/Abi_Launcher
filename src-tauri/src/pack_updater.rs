@@ -105,6 +105,17 @@ pub fn effective_file_mode(file: &ManifestFile) -> FileMode {
     }
 }
 
+// Only runtime settings, never mods, scripts or the defaultconfigs templates.
+// The caller passes a normalized path_key.
+fn is_runtime_config(key: &str) -> bool {
+    key == "tacz/tacz-pre.toml"
+        || (key.starts_with("config/")
+            && matches!(
+                key.rsplit_once('.').map(|(_, ext)| ext),
+                Some("toml" | "json" | "json5" | "snbt" | "yaml" | "yml" | "properties" | "txt" | "cfg")
+            ))
+}
+
 /// Возвращает true, если существующий на диске файл относится к пользовательским данным/конфигам
 /// и не должен перезаписываться при мягком ремонте сборки (`repair_pack`).
 pub fn is_repair_protected_path(rel_path: &str, mode: FileMode) -> bool {
@@ -319,31 +330,32 @@ where
                     if disk_sha == file.sha256 {
                         // Актуален
                     } else if let Some(p) = prev.filter(|r| r.mode == FileMode::Managed) {
-                        if p.kept_by_user.unwrap_or(false) {
-                            if !file.required
-                                && p.target_sha256.as_deref() == Some(file.sha256.as_str())
-                                && disk_sha == p.sha256
-                            {
-                                kept_by_user.push((
-                                    file.clone(),
-                                    ManagedFileRecord {
-                                        sha256: disk_sha,
-                                        size: meta.len(),
-                                        mtime_ms: mtime,
-                                        mode: FileMode::Managed,
-                                        kept_by_user: Some(true),
-                                        target_sha256: Some(file.sha256.clone()),
-                                    },
-                                ));
-                            } else {
-                                conflicts.push(ConflictView {
-                                    path: file.path.clone(),
-                                    kind: ConflictKind::Modified,
-                                    can_keep: !file.required,
-                                });
-                                conflict_files.insert(file.path.clone(), file.clone());
-                            }
-                        } else if disk_sha == p.sha256 {
+                        // Compare the two published versions separately from the local file.
+                        // Mods may rewrite settings on every launch. Keep the published hash
+                        // across updates so a future change by the author is still detected.
+                        let kept = p.kept_by_user.unwrap_or(false);
+                        let old_target = if kept {
+                            p.target_sha256.as_deref()
+                        } else {
+                            Some(p.sha256.as_str())
+                        };
+                        let same_target = old_target == Some(file.sha256.as_str());
+                        let config = is_runtime_config(&key)
+                            && previous_state.as_ref().is_some_and(|s| s.pack_id == manifest.pack_id);
+                        let preserve_local = config && meta.is_file() && (meta.len() > 0 || file.size == 0);
+                        if same_target && (preserve_local || (kept && !file.required && disk_sha == p.sha256)) {
+                            kept_by_user.push((
+                                file.clone(),
+                                ManagedFileRecord {
+                                    sha256: disk_sha,
+                                    size: meta.len(),
+                                    mtime_ms: mtime,
+                                    mode: FileMode::Managed,
+                                    kept_by_user: Some(true),
+                                    target_sha256: Some(file.sha256.clone()),
+                                },
+                            ));
+                        } else if (!kept || config) && old_target == Some(disk_sha.as_str()) {
                             to_download.push(file.clone());
                         } else {
                             conflicts.push(ConflictView {

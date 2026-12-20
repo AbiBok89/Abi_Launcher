@@ -25,12 +25,12 @@ export function UpdatePreviewDialog({ plan }: { plan: UpdatePreview }) {
     return () => element.close()
   }, [])
 
+  const backups = useMemo(() => new Set(plan.backups), [plan.backups])
   const groups = useMemo(() => [
     { label: 'Добавить', paths: plan.added, color: 'text-emerald-300' },
     { label: 'Обновить', paths: plan.replaced, color: 'text-sky-300' },
     { label: 'Удалить', paths: plan.removed, color: 'text-rose-300' },
-    { label: 'Оставить свои', paths: plan.kept, color: 'text-amber-200' },
-    { label: 'Сохранить копию', paths: plan.backups, color: 'text-amber-200' }
+    { label: 'Оставить свои', paths: plan.kept, color: 'text-amber-200' }
   ], [plan])
   const visible = useMemo(() => groups.map(group => ({
     ...group,
@@ -85,7 +85,14 @@ export function UpdatePreviewDialog({ plan }: { plan: UpdatePreview }) {
               {visible.map(group => <details key={group.label} open={query !== '' || undefined}>
                 <summary className={'cursor-pointer py-2 font-medium ' + group.color}>{group.label} · {group.paths.length}</summary>
                 <ul className="max-h-40 overflow-auto pb-2 font-mono text-xs text-slate-300">
-                  {group.paths.map(path => <li key={path} className="break-all py-1">{path}</li>)}
+                  {group.paths.map(path => (
+                    <li key={path} className="flex items-start justify-between gap-3 py-1">
+                      <span className="min-w-0 break-all">{path}</span>
+                      {backups.has(path) && (
+                        <span className="shrink-0 font-sans text-amber-200">С копией</span>
+                      )}
+                    </li>
+                  ))}
                 </ul>
               </details>)}
               {!visible.length && <p className="py-2 text-slate-400">Файлы не найдены</p>}
@@ -93,7 +100,9 @@ export function UpdatePreviewDialog({ plan }: { plan: UpdatePreview }) {
           </> : <p>Файлы совпадают. Обновится информация о версии сборки.</p>}
           <p className="flex items-start gap-2 text-xs leading-relaxed text-slate-400">
             <ShieldCheck size={16} className="shrink-0 text-emerald-300"/>
-            Проверьте список файлов перед обновлением. {plan.backups.length > 0 && 'AbiLauncher сохранит резервные копии изменённых файлов.'}
+            {backups.size > 0
+              ? `Перед обновлением AbiLauncher сохранит резервные копии отмеченных файлов (${backups.size}).`
+              : 'Проверьте список файлов перед обновлением.'}
           </p>
           {error && <p role="alert" className="text-rose-300">{error}</p>}
         </section>

@@ -274,6 +274,138 @@ async fn update_preview_cancels_rejects_stale_files_and_reuses_verified_cache() 
 }
 
 #[tokio::test]
+async fn mod_only_updates_preserve_local_settings_until_the_author_changes_them() {
+    use crate::error::CancelToken;
+    use crate::pack_updater::{
+        apply_pack_sync, plan_pack_repair, plan_pack_sync, state_file_path, ManagedFileRecord,
+        PackInstanceState,
+    };
+    use crate::types::{FileMode, Loader, ManifestFile, ManifestFileSource, ManifestJson};
+    use sha2::{Digest, Sha256};
+
+    let tmp = Sandbox::new("config-delta");
+    let root = &tmp.0;
+    let cancel = CancelToken::new();
+    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let make_file = |path: &str| ManifestFile {
+        path: path.into(),
+        size: 4,
+        sha256: hash(b"base"),
+        mode: FileMode::Managed,
+        required: true,
+        source: ManifestFileSource::Url {
+            url: "https://example.invalid/base".into(),
+        },
+    };
+    let paths = [
+        "config/mod/common.toml",
+        "config/HUD/curios.json",
+        "tacz/tacz-pre.toml",
+    ];
+    let mut state = PackInstanceState {
+        schema_version: 1,
+        pack_id: "demo".into(),
+        version: "1".into(),
+        updated_at: String::new(),
+        managed: Default::default(),
+    };
+    for path in paths {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"local").unwrap();
+        state.managed.insert(
+            path.into(),
+            ManagedFileRecord {
+                sha256: hash(b"base"),
+                size: 4,
+                mtime_ms: 0.0,
+                mode: FileMode::Managed,
+                kept_by_user: None,
+                target_sha256: None,
+            },
+        );
+    }
+    let cached = root.join(".abilauncher/staging/2/files/mods/new.jar");
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::write(cached, b"base").unwrap();
+    fs::write(state_file_path(root), serde_json::to_vec(&state).unwrap()).unwrap();
+    let mut manifest = ManifestJson {
+        schema_version: 1,
+        pack_id: "demo".into(),
+        version: "2".into(),
+        created_at: None,
+        minecraft: "1.20.1".into(),
+        loader: Loader::Forge {
+            version: "47".into(),
+        },
+        java: None,
+        archives: vec![],
+        files: paths.map(make_file).to_vec(),
+    };
+    manifest.files.push(make_file("mods/new.jar"));
+    let plan = plan_pack_sync(root, &manifest, false, &cancel, |_| {})
+        .await
+        .unwrap();
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(plan.kept_by_user.len(), paths.len());
+    assert_eq!(plan.to_download.len(), 1);
+    assert_eq!(plan.to_download[0].path, "mods/new.jar");
+    let next = apply_pack_sync(
+        &crate::http::build_http_client(),
+        &crate::log::AppLogger::new(),
+        root,
+        &manifest,
+        plan,
+        &Default::default(),
+        None,
+        &cancel,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    for path in paths {
+        assert_eq!(fs::read(root.join(path)).unwrap(), b"local");
+        assert_eq!(next.managed[path].sha256, hash(b"local"));
+        assert_eq!(next.managed[path].target_sha256, Some(hash(b"base")));
+    }
+    assert!(!root.join(".abilauncher/backups").exists());
+    fs::write(root.join(paths[0]), b"local again").unwrap();
+    let plan = plan_pack_sync(root, &manifest, true, &cancel, |_| {})
+        .await
+        .unwrap();
+    assert!(plan.to_download.is_empty() && plan.conflicts.is_empty());
+    let repair = plan_pack_repair(root, &manifest, &cancel, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(repair.to_download.len(), paths.len());
+
+    manifest.version = "3".into();
+    manifest.files[0].sha256 = hash(b"next");
+    manifest.files[1].sha256 = hash(b"next");
+    fs::write(root.join(paths[1]), b"base").unwrap();
+    fs::remove_file(root.join(paths[2])).unwrap();
+    fs::write(root.join("mods/new.jar"), b"wrong").unwrap();
+    let plan = plan_pack_sync(root, &manifest, false, &cancel, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.to_download
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+        [paths[1], paths[2]]
+    );
+    assert_eq!(
+        plan.conflicts
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>(),
+        [paths[0], "mods/new.jar"]
+    );
+    assert!(plan.conflicts.iter().all(|c| !c.can_keep));
+}
+
+#[tokio::test]
 async fn shared_addon_import_does_not_overwrite_or_toggle_into_existing_file() {
     use crate::types::PackAddonCategory::Mod;
     let tmp = Sandbox::new("addons");

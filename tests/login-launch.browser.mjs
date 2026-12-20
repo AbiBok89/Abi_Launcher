@@ -181,6 +181,8 @@ function exercise(scenario) {
           removed: ['mods/old.jar'], replaced: ['mods/base.jar'], backups: ['mods/base.jar'], kept: []
         } })
         const modal = await waitFor(() => find('dialog[open]'), 'preview')
+        const baseRows = [...modal.querySelectorAll('li')].filter(row => row.textContent.includes('mods/base.jar'))
+        if (baseRows.length !== 1 || !baseRows[0].textContent.includes('С копией')) throw Error('Duplicate or missing backup marker')
         const bounds = modal.getBoundingClientRect()
         if (bounds.bottom > innerHeight || bounds.right > innerWidth) throw Error('Dialog overflow')
         fill('dialog input[aria-label="Поиск файлов"]','new.jar')
