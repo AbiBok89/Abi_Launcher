@@ -1,4 +1,6 @@
 pub mod archive;
+mod addon_meta;
+mod crash_bundle;
 pub mod auth_config;
 pub mod catalog_service;
 pub mod commands;
@@ -11,6 +13,10 @@ pub mod game_launcher;
 pub mod github;
 pub mod http;
 pub mod java_manager;
+mod library;
+mod restore;
+mod transfer;
+mod update_preview;
 pub mod launcher_service;
 pub mod launcher_updater;
 pub mod log;
@@ -24,6 +30,8 @@ pub mod types;
 pub mod yggdrasil_auth;
 
 #[cfg(test)]
+mod library_tests;
+#[cfg(test)]
 mod tests;
 
 use commands::AppContext;
@@ -33,6 +41,7 @@ use log::AppLogger;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
 use tauri::{Emitter, Manager, Theme, WindowEvent};
 use types::AfterLaunch;
 
@@ -94,6 +103,11 @@ pub fn run() {
             let app_for_state = app.handle().clone();
             service.set_state_emitter(move |ev| {
                 let _ = app_for_state.emit_to("main", "pack:state", ev);
+            });
+
+            let app_for_preview = app.handle().clone();
+            service.preview.connect(move |preview| {
+                app_for_preview.emit_to("main", "pack:preview", preview).is_ok()
             });
 
             let app_for_crash = app.handle().clone();
@@ -222,16 +236,21 @@ pub fn run() {
             commands::auth_switch_account,
             commands::auth_logout,
             commands::auth_open_site_page,
+            commands::library_status,
+            commands::library_free_space,
             commands::catalog_load,
             commands::catalog_add_repo,
             commands::catalog_remove_repo,
             commands::pack_check,
             commands::pack_install,
+            commands::pack_confirm_update,
             commands::pack_play,
             commands::pack_cancel,
+            commands::pack_transfer,
             commands::pack_open_folder,
             commands::pack_latest_crash_report,
             commands::get_last_crash_report,
+            commands::pack_export_crash_bundle,
             commands::repair_pack,
             commands::get_active_route,
             commands::get_site_announcement,
@@ -239,6 +258,10 @@ pub fn run() {
             commands::pack_toggle_addon,
             commands::pack_delete_addon,
             commands::pack_import_addon,
+            commands::pack_import_addon_paths,
+            commands::pack_restore_backup,
+            commands::pack_delete_backup,
+            commands::play_stats,
             commands::java_list,
             commands::java_test,
             commands::server_ping,

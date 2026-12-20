@@ -458,6 +458,7 @@ async fn download_once<F>(
 where
     F: FnMut(i64) + Send,
 {
+    cancel.permit(0).await?;
     let mut existing = match tokio::fs::metadata(part).await {
         Ok(m) => m.len(),
         Err(_) => 0,
@@ -539,8 +540,11 @@ where
                             ));
                         }
                     }
-                    file.write_all(&chunk).await?;
-                    on_bytes(chunk.len() as i64);
+                    for block in chunk.chunks(64 * 1024) {
+                        cancel.permit(block.len()).await?;
+                        file.write_all(block).await?;
+                        on_bytes(block.len() as i64);
+                    }
                 }
             }
         }

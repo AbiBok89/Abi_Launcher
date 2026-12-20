@@ -7,7 +7,7 @@ use crate::fsutil::{
 };
 use crate::http::{download_verified, hash_file, ChecksumAlgo, DownloadSpec, HostPolicy};
 use crate::log::AppLogger;
-use crate::paths::{matches_any, path_key, LAUNCHER_META_DIR};
+use crate::paths::{glob_to_regex, path_key, LAUNCHER_META_DIR};
 use crate::types::{
     ConflictChoice, ConflictKind, ConflictView, FileMode, ManifestFile, ManifestFileSource,
     ManifestJson, Stage,
@@ -54,10 +54,6 @@ pub const ALWAYS_INITIAL_USER_GLOBS: &[&str] = &[
     "ESM/**",
 ];
 
-/// Файлы, которые автоматически обновляются при выходе новой версии сборки без диалога конфликта
-/// (например, servers.dat, чтобы синхронизировать актуальный список серверов).
-pub const AUTO_SYNC_ON_UPDATE_GLOBS: &[&str] = &["servers.dat"];
-
 pub const PROTECTED_USER_GLOBS: &[&str] = &[
     "saves/**",
     "screenshots/**",
@@ -101,10 +97,8 @@ pub const PROTECTED_USER_GLOBS: &[&str] = &[
 ];
 
 pub fn effective_file_mode(file: &ManifestFile) -> FileMode {
-    if matches_any(&file.path, AUTO_SYNC_ON_UPDATE_GLOBS) {
-        return FileMode::Managed;
-    }
-    if file.mode == FileMode::Initial || matches_any(&file.path, ALWAYS_INITIAL_USER_GLOBS) {
+    // Existing player data is initial-only, even with a legacy managed manifest.
+    if is_repair_protected_path(&file.path, file.mode) {
         FileMode::Initial
     } else {
         file.mode
@@ -114,9 +108,15 @@ pub fn effective_file_mode(file: &ManifestFile) -> FileMode {
 /// Возвращает true, если существующий на диске файл относится к пользовательским данным/конфигам
 /// и не должен перезаписываться при мягком ремонте сборки (`repair_pack`).
 pub fn is_repair_protected_path(rel_path: &str, mode: FileMode) -> bool {
-    mode == FileMode::Initial
-        || matches_any(rel_path, PROTECTED_USER_GLOBS)
-        || matches_any(rel_path, ALWAYS_INITIAL_USER_GLOBS)
+    // These lists are constant. Avoid recompiling every glob for every file.
+    static PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> = std::sync::LazyLock::new(|| {
+        let mut seen = HashSet::new();
+        PROTECTED_USER_GLOBS.iter().chain(ALWAYS_INITIAL_USER_GLOBS)
+            .filter(|glob| seen.insert(**glob))
+            .map(|glob| glob_to_regex(glob).expect("valid built-in user glob"))
+            .collect()
+    });
+    mode == FileMode::Initial || PATTERNS.iter().any(|re| re.is_match(rel_path))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,9 +318,6 @@ where
 
                     if disk_sha == file.sha256 {
                         // Актуален
-                    } else if matches_any(&file.path, AUTO_SYNC_ON_UPDATE_GLOBS) {
-                        // Список серверов (servers.dat) обновляется автоматически при синхронизации новой версии
-                        to_download.push(file.clone());
                     } else if let Some(p) = prev.filter(|r| r.mode == FileMode::Managed) {
                         if p.kept_by_user.unwrap_or(false) {
                             if !file.required
@@ -391,7 +388,7 @@ where
             if manifest_keys.contains(&path_key(rel)) {
                 continue;
             }
-            if matches_any(rel, PROTECTED_USER_GLOBS) {
+            if is_repair_protected_path(rel, rec.mode) {
                 continue;
             }
             let abs = safe_join(instance_dir, rel)?;
@@ -570,6 +567,7 @@ pub async fn apply_pack_sync<F>(
     manifest: &ManifestJson,
     plan: SyncPlan,
     resolutions: &HashMap<String, ConflictChoice>,
+    preview: Option<crate::update_preview::Request<'_>>,
     cancel: &CancelToken,
     on_progress: F,
 ) -> AppResult<PackInstanceState>
@@ -704,12 +702,29 @@ where
     let total_download_bytes = total_bytes_files
         .max(bytes_already_staged + pending_archive_bytes + pending_direct_bytes);
 
+    let download = pending_archive_bytes.saturating_add(pending_direct_bytes);
+    let mut required = download.saturating_add(pending_extracted_bytes);
+    for rel in &backup_targets {
+        let path = safe_join(instance_dir, rel)?;
+        assert_real_inside(instance_dir, &path).await?;
+        required = required.saturating_add(tokio::fs::metadata(path).await?.len());
+    }
+    let snapshot = if let Some(ref request) = preview {
+        request.confirm(crate::update_preview::Changes {
+            instance: instance_dir,
+            manifest,
+            files: &files_to_stage,
+            removed: &delete_targets,
+            backups: &backup_targets,
+            kept: resolutions.iter()
+                .filter(|(_, choice)| **choice == ConflictChoice::Keep)
+                .map(|(path, _)| path.clone()).collect(),
+            download, required,
+        }, cancel).await?
+    } else { None };
+    cancel.check()?;
+    assert_free_space(instance_dir, required).await?;
     if !pending_files.is_empty() {
-        assert_free_space(
-            instance_dir,
-            pending_archive_bytes + pending_direct_bytes + pending_extracted_bytes,
-        )
-        .await?;
         ensure_dir(&staging_files_dir).await?;
         ensure_dir(&staging_archives_dir).await?;
     }
@@ -960,6 +975,13 @@ where
         }
     }
 
+    cancel.check()?;
+    if let Some(ref request) = preview {
+        crate::library::check_root(request.profile, request.root, true)?;
+    }
+    if let Some(ref snapshot) = snapshot {
+        snapshot.verify(instance_dir).await?;
+    }
     emit_progress(
         Stage::Apply,
         "Применение файлов сборки".to_string(),
@@ -987,6 +1009,10 @@ where
         }
     }
 
+    // Complete state metadata after the first file swap even if cancellation
+    // arrives during this non-interruptible phase.
+    cancel.check()?;
+    let commit_token = CancelToken::new();
     for file in &files_to_stage {
         let src = safe_join(&staging_files_dir, &file.path)?;
         let dst = safe_join(instance_dir, &file.path)?;
@@ -1000,7 +1026,11 @@ where
     for rel in &delete_targets {
         let target = safe_join(instance_dir, rel)?;
         assert_real_inside(instance_dir, &target).await?;
-        let _ = tokio::fs::remove_file(&target).await;
+        match tokio::fs::remove_file(&target).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
 
     let kept_map: HashMap<String, ManagedFileRecord> = keep_entries
@@ -1018,7 +1048,7 @@ where
         let meta = tokio::fs::metadata(&abs).await?;
         let eff_mode = effective_file_mode(file);
         let sha = if eff_mode == FileMode::Initial {
-            hash_file(&abs, ChecksumAlgo::Sha256, cancel).await?
+            hash_file(&abs, ChecksumAlgo::Sha256, &commit_token).await?
         } else {
             file.sha256.clone()
         };

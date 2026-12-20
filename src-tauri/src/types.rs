@@ -384,6 +384,24 @@ pub struct PackAddonItem {
     pub source: PackAddonSource,
     pub enabled: bool,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_format: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader_hint: Option<String>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub dependencies: Vec<String>,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub provides: Vec<String>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub game_range: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +410,16 @@ pub struct PackBackupItem {
     pub name: String,
     pub modified_at: String,
     pub files_count: usize,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreResult {
+    pub restored_files: usize,
+    pub safety_backup_name: Option<String>,
+    pub content: PackContentView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

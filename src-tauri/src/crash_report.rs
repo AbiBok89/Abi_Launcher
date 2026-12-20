@@ -87,12 +87,47 @@ pub fn analyze_crash_text(
         );
     }
 
-    // 5. Конфликт / ошибка загрузки модов
+    // 5. Дубликаты модов / отсутствующие зависимости / конфликт загрузки модов
+    if lower.contains("found duplicate")
+        || lower.contains("duplicate mod")
+        || lower.contains("multiple mods with the same")
+    {
+        return (
+            CrashDiagnosisCategory::Mod,
+            "Вероятно, найдены дубликаты модов".to_string(),
+            "Две версии одного и того же мода могут конфликтовать. Откройте менеджер модов, найдите повторяющиеся файлы (особенно добавленные вручную) и отключите лишний.".to_string(),
+        );
+    }
+
+    if lower.contains("missing or unsupported mandatory dependencies")
+        || lower.contains("missing mandatory dependencies")
+        || lower.contains("requires version")
+        || lower.contains("unsatisfied dependency")
+        || lower.contains("is missing dependency")
+    {
+        return (
+            CrashDiagnosisCategory::Mod,
+            "Вероятно, отсутствует обязательная зависимость мода".to_string(),
+            "Один из модов требует дополнительную библиотеку или другую версию мода. Проверьте добавленные вручную моды и фрагмент лога ниже — там обычно указано имя недостающего мода.".to_string(),
+        );
+    }
+
+    if lower.contains("zipexception")
+        || lower.contains("invalid or corrupt jarfile")
+        || lower.contains("unexpected end of zlib input stream")
+        || lower.contains("classformaterror")
+    {
+        return (
+            CrashDiagnosisCategory::Disk,
+            "Вероятно, повреждён JAR-файл или библиотека".to_string(),
+            "Нажмите «Проверить файлы и моды» → «Починить сборку», чтобы перекачать повреждённые файлы. Если ошибка связана с вашим модом, переустановите его.".to_string(),
+        );
+    }
+
     if lower.contains("modloadingexception")
         || lower.contains("mixinapplyerror")
         || lower.contains("mixintransformererror")
         || lower.contains("incompatible mods found")
-        || lower.contains("missing or unsupported mandatory dependencies")
         || lower.contains("failed to create mod instance")
         || lower.contains("caught exception from")
         || lower.contains("suspicious classes")
@@ -104,6 +139,19 @@ pub fn analyze_crash_text(
             CrashDiagnosisCategory::Mod,
             "Конфликт или ошибка загрузки модов".to_string(),
             "Проверьте дополнительные моды, добавленные вручную, или нажмите «Починить сборку», чтобы восстановить повреждённые файлы.".to_string(),
+        );
+    }
+
+    // 6. Ошибки подключения к серверу
+    if lower.contains("failed to connect to the server")
+        || lower.contains("connection refused")
+        || lower.contains("unknownhostexception")
+        || lower.contains("invalid session")
+    {
+        return (
+            CrashDiagnosisCategory::Unknown,
+            "Вероятная проблема с подключением к серверу".to_string(),
+            "Проверьте интернет-соединение, доступность сервера и актуальность авторизации (при ошибке Invalid session перезайдите в аккаунт).".to_string(),
         );
     }
 
@@ -152,9 +200,9 @@ pub async fn find_latest_crash_txt(
     }
 
     let (_, path) = best?;
-    let bytes = tokio::fs::read(&path).await.ok()?;
+    let (bytes,truncated) = crate::fsutil::read_window(&path,MAX_CRASH_FILE_BYTES,false).await?;
     let text = String::from_utf8_lossy(&bytes);
-    let trimmed = if text.len() > MAX_CRASH_FILE_BYTES {
+    let trimmed = if truncated {
         let cut: String = text.chars().take(MAX_CRASH_FILE_BYTES).collect();
         format!("{cut}\n\n... (файл краш-репорта сокращён до 64 КБ)")
     } else {
@@ -166,15 +214,10 @@ pub async fn find_latest_crash_txt(
 /// Читает хвост `logs/latest.log` (до 150 последних строк).
 pub async fn read_latest_log_tail(instance_dir: &Path) -> String {
     let log_path = instance_dir.join("logs").join("latest.log");
-    let Ok(bytes) = tokio::fs::read(&log_path).await else {
+    let Some((bytes,_)) = crate::fsutil::read_window(&log_path,MAX_LATEST_LOG_READ_BYTES,true).await else {
         return String::new();
     };
-    let slice = if bytes.len() > MAX_LATEST_LOG_READ_BYTES {
-        &bytes[bytes.len() - MAX_LATEST_LOG_READ_BYTES..]
-    } else {
-        &bytes[..]
-    };
-    let text = String::from_utf8_lossy(slice);
+    let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(LATEST_LOG_TAIL_LINES);
     lines[start..].join("\n")
@@ -278,5 +321,47 @@ pub async fn build_smart_crash_report(
         crash_file_path,
         excerpt,
         full_report_text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_duplicates_missing_deps_corrupt_jars_and_connection_errors() {
+        let (cat, title, _) = analyze_crash_text("Found duplicate mods: foo", "", Some(1));
+        assert_eq!(cat, CrashDiagnosisCategory::Mod);
+        assert!(title.to_lowercase().contains("дубликат"));
+
+        let (cat, title, _) =
+            analyze_crash_text("Missing or unsupported mandatory dependencies: bar", "", Some(1));
+        assert_eq!(cat, CrashDiagnosisCategory::Mod);
+        assert!(title.to_lowercase().contains("зависимост"));
+
+        let (cat, title, _) =
+            analyze_crash_text("java.util.zip.ZipException: invalid LOC header", "", Some(1));
+        assert_eq!(cat, CrashDiagnosisCategory::Disk);
+        assert!(title.to_lowercase().contains("поврежд"));
+
+        let (cat, title, _) =
+            analyze_crash_text("", "Failed to connect to the server: Connection refused", Some(1));
+        assert_eq!(cat, CrashDiagnosisCategory::Unknown);
+        assert!(title.to_lowercase().contains("подключ"));
+    }
+
+    #[test]
+    fn redacts_access_token_from_launch_params() {
+        let args = vec![
+            "--username".to_string(),
+            "Tester".to_string(),
+            "--accessToken".to_string(),
+            "fake-secret-token-999".to_string(),
+            "--accessToken=another-fake-888".to_string(),
+        ];
+        let safe = format_safe_launch_params(&args, "java", 4096, None);
+        assert!(!safe.contains("fake-secret-token-999"));
+        assert!(!safe.contains("another-fake-888"));
+        assert!(safe.contains("<скрыто>"));
     }
 }

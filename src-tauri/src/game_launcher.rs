@@ -681,9 +681,9 @@ pub async fn find_latest_crash_report(
     }
 
     let (file_name, mtime_secs, path) = best?;
-    let bytes = tokio::fs::read(&path).await.ok()?;
+    let (bytes,cut) = crate::fsutil::read_window(&path,32*1024,false).await?;
     let content_full = String::from_utf8_lossy(&bytes);
-    let content = if content_full.len() > 32 * 1024 {
+    let content = if cut {
         let truncated: String = content_full.chars().take(12000).collect();
         format!("{truncated}\n\n... (отчёт сокращён, полный файл: {file_name})")
     } else {

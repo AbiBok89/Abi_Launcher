@@ -63,6 +63,12 @@ const api: AbiApi = {
   deletePackAddon: (packKey, category, fileName) =>
     ipcRenderer.invoke('pack:deleteAddon', packKey, category, fileName),
   importPackAddon: (packKey, category) => ipcRenderer.invoke('pack:importAddon', packKey, category),
+  importPackAddonPaths: (packKey, category, paths) =>
+    ipcRenderer.invoke('pack:importAddonPaths', packKey, category, paths),
+  restorePackBackup: (packKey, backupName) =>
+    ipcRenderer.invoke('pack:restoreBackup', packKey, backupName),
+  deletePackBackup: (packKey, backupName) =>
+    ipcRenderer.invoke('pack:deleteBackup', packKey, backupName),
   listJava: () => ipcRenderer.invoke('java:list'),
   testJava: (javaPath) => ipcRenderer.invoke('java:test', javaPath),
 

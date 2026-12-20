@@ -9,7 +9,7 @@ use crate::catalog_service::{
 use crate::diagnostics::build_diagnostics_report;
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::error::{AppResult, CancelToken, ErrorCode, LauncherError};
-use crate::fsutil::ensure_dir;
+use crate::fsutil::{assert_real_inside, ensure_dir};
 use crate::game_launcher::{find_latest_crash_report, launch_game, YggdrasilLaunchAuth};
 use crate::github::parse_repo_input;
 use crate::http::{build_http_client, HostPolicy};
@@ -26,11 +26,12 @@ use crate::storage::{
     compute_default_memory_mb, total_system_memory_mb, PlaytimeStore, ProfileStore, SettingsStore,
 };
 use crate::types::{
-    ActiveRouteInfo, AppInfo, CatalogResult, ConflictChoice, CrashFileReportView, CrashReportView,
-    CustomRepo, GameEvent, JavaInfoView, ManifestJson, NewsResult, PackAddonCategory,
-    PackAddonItem, PackAddonSource, PackBackupItem, PackContentView, PackInfoJson, PackStateEvent,
-    PackStatus, PackView, PlayOptions, Profile, ProfilesState, ProgressEvent, RepairPackResult,
-    ServerStatus, Settings, SettingsPatch, SiteAnnouncement, Stage,
+    ActiveRouteInfo, AppInfo, BackupRestoreResult, CatalogResult, ConflictChoice,
+    CrashFileReportView, CrashReportView, CustomRepo, GameEvent, JavaInfoView, ManifestJson,
+    NewsResult, PackAddonCategory, PackAddonItem, PackAddonSource, PackBackupItem,
+    PackContentView, PackInfoJson, PackStateEvent, PackStatus, PackView, PlayOptions, Profile,
+    ProfilesState, ProgressEvent, RepairPackResult, ServerStatus, Settings, SettingsPatch,
+    SiteAnnouncement, Stage,
 };
 use crate::yggdrasil_auth::{
     ensure_authlib_injector, AuthSession, AuthState, AuthSwitchResult, YggdrasilAuthStore,
@@ -61,6 +62,7 @@ impl Drop for ActiveOpGuard {
 
 #[derive(Clone)]
 pub struct LauncherService {
+    pub preview: Arc<crate::update_preview::Gate>,
     user_data_dir: PathBuf,
     launcher_version: String,
     http: Client,
@@ -103,6 +105,7 @@ impl LauncherService {
             launcher_version,
             http,
             log,
+            preview: Arc::default(),
             active_ops: Arc::new(StdMutex::new(HashMap::new())),
             running_packs: Arc::new(StdMutex::new(HashSet::new())),
             last_crash_reports: Arc::new(StdMutex::new(HashMap::new())),
@@ -226,6 +229,27 @@ impl LauncherService {
         ))
     }
 
+    pub async fn library_root(&self, writing: bool) -> AppResult<PathBuf> {
+        let cached = self.settings_store.load().await?;
+        crate::library::check_root(&self.user_data_dir, Path::new(&cached.install_dir), writing)
+    }
+
+    pub async fn lock_library(&self, pack_key: &str, runtime: bool)
+        -> AppResult<(std::fs::File, Option<std::fs::File>)>
+    {
+        let root = self.library_root(true).await?;
+        let lease = crate::library::acquire(&root, pack_key, runtime)?;
+        crate::restore::recover(&root.join("instances").join(pack_key)).await?;
+        Ok(lease)
+    }
+
+    pub fn pause_download(&self, key: &str, paused: bool) -> bool {
+        let Ok(active) = self.active_ops.lock() else { return false };
+        let Some(token) = active.get(key) else { return false };
+        token.pause(paused);
+        true
+    }
+
     pub fn cancel_operation(&self, pack_key: &str) -> bool {
         if let Ok(ops) = self.active_ops.lock() {
             if let Some(tok) = ops.get(pack_key) {
@@ -263,9 +287,7 @@ impl LauncherService {
             },
             total_memory_mb: total_system_memory_mb(),
             user_data_dir: self.user_data_dir.to_string_lossy().into_owned(),
-            default_install_dir: self
-                .user_data_dir
-                .join("gamedata")
+            default_install_dir: crate::storage::game_root(&self.user_data_dir)
                 .to_string_lossy()
                 .into_owned(),
         }
@@ -276,6 +298,10 @@ impl LauncherService {
     }
 
     pub async fn update_settings(&self, patch: SettingsPatch) -> AppResult<Settings> {
+        if patch.install_dir.is_some() && self.has_active_ops_or_games() {
+            return Err(LauncherError::new(ErrorCode::Busy, "Папка игр занята",
+                "Закройте игру и дождитесь завершения операций перед сменой папки."));
+        }
         let route_changed = patch.preferred_route.is_some();
         let discord_changed = patch.discord_rpc_enabled;
         let updated = self.settings_store.update(patch).await?;
@@ -521,7 +547,7 @@ impl LauncherService {
                 files_done: u.files_done,
                 files_total: u.files_total,
                 speed: u.speed,
-                cancellable,
+                cancellable: cancellable && u.stage != Stage::Apply,
             });
         }
     }
@@ -553,6 +579,7 @@ impl LauncherService {
 
     pub async fn check_pack(&self, pack_key: &str) -> AppResult<PackView> {
         let (cancel, _guard) = self.acquire_op(pack_key)?;
+        let (_pack_lease, _runtime_lease) = self.lock_library(pack_key, false).await?;
         let entry = self.get_loaded_entry(pack_key).await?;
         let settings = self.settings_store.load().await?;
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
@@ -906,6 +933,12 @@ impl LauncherService {
                 &manifest,
                 plan,
                 resolutions,
+                Some(crate::update_preview::Request {
+                    gate: &self.preview,
+                    name: &pack_info.name,
+                    profile: &self.user_data_dir,
+                    root: &install_dir,
+                }),
                 cancel,
                 apply_cb,
             )
@@ -968,6 +1001,7 @@ impl LauncherService {
 
     pub async fn repair_pack(&self, pack_key: &str) -> AppResult<RepairPackResult> {
         let (cancel, _guard) = self.acquire_op(pack_key)?;
+        let (_pack_lease, _runtime_lease) = self.lock_library(pack_key, true).await?;
         let entry = self.get_loaded_entry(pack_key).await?;
         let settings = self.settings_store.load().await?;
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
@@ -1030,6 +1064,10 @@ impl LauncherService {
                     &manifest,
                     plan,
                     &HashMap::new(),
+                    Some(crate::update_preview::Request {
+                        gate: &self.preview, name: &view.name,
+                        profile: &self.user_data_dir, root: &install_dir,
+                    }),
                     &cancel,
                     apply_cb,
                 )
@@ -1102,6 +1140,7 @@ impl LauncherService {
         resolutions: HashMap<String, ConflictChoice>,
     ) -> AppResult<PackView> {
         let (cancel, _guard) = self.acquire_op(pack_key)?;
+        let (_pack_lease, _runtime_lease) = self.lock_library(pack_key, true).await?;
         let prev_entry = self.get_loaded_entry(pack_key).await?;
         let mut fallback_view = prev_entry.view.clone();
 
@@ -1145,6 +1184,7 @@ impl LauncherService {
 
     pub async fn play_pack(&self, pack_key: &str, options: PlayOptions) -> AppResult<PackView> {
         let (cancel, _guard) = self.acquire_op(pack_key)?;
+        let (game_lease, _runtime_lease) = self.lock_library(pack_key, true).await?;
         let auth_cfg = load_auth_config(&self.user_data_dir).await;
         let pref_route = self.preferred_route().await;
         let auth_state = self
@@ -1226,7 +1266,7 @@ impl LauncherService {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| settings.jvm_preset.as_deref().filter(|s| !s.trim().is_empty()));
 
-        let auto_join = options.join_server.unwrap_or(settings.auto_join_server);
+        let auto_join = options.join_server.unwrap_or(false);
 
         view.status = PackStatus::Launching;
         self.emit_pack_state(&view).await;
@@ -1309,6 +1349,8 @@ impl LauncherService {
                 });
             },
             move |report| {
+                // Keep the pack locked until the game exits, even after play_pack returns.
+                drop(game_lease);
                 let any_still_running = if let Ok(mut rp) = this_exit.running_packs.lock() {
                     rp.remove(&key_exit);
                     !rp.is_empty()
@@ -1360,6 +1402,22 @@ impl LauncherService {
         Ok(view)
     }
 
+    pub async fn play_stats(&self) -> [u64; 3] {
+        let now=chrono::Utc::now().timestamp();
+        let mut totals=[0_u64;3];
+        for record in self.playtime_store.get_all().await.into_values() {
+            totals[2]=totals[2].saturating_add(record.sessions);
+            for (start,duration) in record.recent {
+                for (i,days) in [7,30].iter().enumerate() {
+                    let end=start.saturating_add(duration.min(i64::MAX as u64) as i64).min(now);
+                    let seconds=(end-start.max(now-days*86400)).max(0);
+                    totals[i]=totals[i].saturating_add(seconds as u64);
+                }
+            }
+        }
+        totals
+    }
+
     pub async fn list_java(&self) -> AppResult<Vec<JavaInfoView>> {
         let settings = self.settings_store.load().await?;
         Ok(discover_java_installations(Path::new(&settings.install_dir)).await)
@@ -1401,7 +1459,7 @@ impl LauncherService {
 
     fn validate_addon_filename(file_name: &str) -> AppResult<&str> {
         let trimmed = file_name.trim();
-        if trimmed.is_empty()
+        if check_relative_path(trimmed).is_some()
             || trimmed == "."
             || trimmed == ".."
             || trimmed.contains('/')
@@ -1501,14 +1559,66 @@ impl LauncherService {
                     PackAddonSource::User
                 };
 
+                let entry_path = entry.path();
+                let is_file = meta.is_file();
                 addons.push(PackAddonItem {
                     name: Self::format_addon_display_name(&file_name),
                     file_name,
                     category,
                     source,
                     enabled,
-                    size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                    size_bytes: if is_file { meta.len() } else { 0 },
+                    mod_id: None,
+                    version: None,
+                    author: None,
+                    description: None,
+                    pack_format: None,
+                    loader_hint: None, dependencies: vec![], provides: vec![], game_range: None,
                 });
+                let _ = entry_path;
+            }
+        }
+
+        // Безопасно читаем метаданные JAR/ZIP без исполнения кода (в отдельном blocking-потоке).
+        // Read the full enabled mod set so dependencies after item 500 are visible.
+        let scan_targets: Vec<(usize, PathBuf, PackAddonCategory)> = addons
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.size_bytes > 0)
+            .map(|(i, a)| {
+                let path = instance_dir
+                    .join(Self::addon_folder_name(a.category))
+                    .join(&a.file_name);
+                (i, path, a.category)
+            })
+            .collect();
+        if !scan_targets.is_empty() {
+            if let Ok(parsed) = tokio::task::spawn_blocking(move || {
+                scan_targets
+                    .into_iter()
+                    .map(|(idx, path, cat)| (idx, crate::addon_meta::read_addon_meta(&path, cat)))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            {
+                for (idx, meta) in parsed {
+                    if let Some(item) = addons.get_mut(idx) {
+                        if let Some(dn) = meta.display_name {
+                            if !dn.is_empty() {
+                                item.name = dn;
+                            }
+                        }
+                        item.mod_id = meta.mod_id;
+                        item.version = meta.version;
+                        item.author = meta.author;
+                        item.description = meta.description;
+                        item.pack_format = meta.pack_format;
+                        item.loader_hint = meta.loader_hint;
+                        item.dependencies=meta.dependencies;
+                        item.provides=meta.provides;
+                        item.game_range=meta.game_range;
+                    }
+                }
             }
         }
 
@@ -1538,6 +1648,7 @@ impl LauncherService {
                     })
                     .unwrap_or_default();
                 let mut files_count = 0usize;
+                let mut size_bytes = 0u64;
                 let mut stack = vec![entry.path()];
                 while let Some(cur) = stack.pop() {
                     if let Ok(mut sub) = tokio::fs::read_dir(&cur).await {
@@ -1545,8 +1656,9 @@ impl LauncherService {
                             if let Ok(cm) = child.metadata().await {
                                 if cm.is_dir() {
                                     stack.push(child.path());
-                                } else {
+                                } else if cm.is_file() {
                                     files_count += 1;
+                                    size_bytes = size_bytes.saturating_add(cm.len());
                                 }
                             }
                         }
@@ -1556,6 +1668,7 @@ impl LauncherService {
                     name,
                     modified_at,
                     files_count,
+                    size_bytes,
                 });
             }
         }
@@ -1574,6 +1687,8 @@ impl LauncherService {
         category: PackAddonCategory,
         file_name: &str,
     ) -> AppResult<PackContentView> {
+        let (_cancel, _guard) = self.acquire_op(pack_key)?;
+        let (_pack_lease, _runtime_lease) = self.lock_library(pack_key, false).await?;
         let safe_name = Self::validate_addon_filename(file_name)?;
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
         let folder = Self::addon_folder_name(category);
@@ -1594,6 +1709,7 @@ impl LauncherService {
 
         let dir_path = instance_dir.join(folder);
         let src = dir_path.join(safe_name);
+        crate::fsutil::assert_real_inside(&instance_dir, &src).await?;
         if !tokio::fs::try_exists(&src).await.unwrap_or(false) {
             return Err(LauncherError::new(
                 ErrorCode::Filesystem,
@@ -1608,6 +1724,9 @@ impl LauncherService {
             format!("{safe_name}.disabled")
         };
         let dst = dir_path.join(&target_name);
+        if tokio::fs::symlink_metadata(&dst).await.is_ok() {
+            return Err(LauncherError::new(ErrorCode::Conflict, "Файл уже существует", target_name));
+        }
         tokio::fs::rename(&src, &dst).await?;
         self.list_pack_content(pack_key).await
     }
@@ -1618,6 +1737,8 @@ impl LauncherService {
         category: PackAddonCategory,
         file_name: &str,
     ) -> AppResult<PackContentView> {
+        let (_cancel, _guard) = self.acquire_op(pack_key)?;
+        let (_pack_lease, _runtime_lease) = self.lock_library(pack_key, false).await?;
         let safe_name = Self::validate_addon_filename(file_name)?;
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
         let folder = Self::addon_folder_name(category);
@@ -1637,6 +1758,7 @@ impl LauncherService {
         }
 
         let target = instance_dir.join(folder).join(safe_name);
+        crate::fsutil::assert_real_inside(&instance_dir, &target).await?;
         if let Ok(meta) = tokio::fs::metadata(&target).await {
             if meta.is_dir() {
                 tokio::fs::remove_dir_all(&target).await?;
@@ -1653,10 +1775,14 @@ impl LauncherService {
         category: PackAddonCategory,
         source_paths: Vec<PathBuf>,
     ) -> AppResult<PackContentView> {
+        let (_cancel, _guard) = self.acquire_op(pack_key)?;
+        let (_pack_lease, _runtime_lease) = self.lock_library(pack_key, false).await?;
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
         let folder = Self::addon_folder_name(category);
         let dest_dir = instance_dir.join(folder);
+        crate::fsutil::assert_real_inside(&instance_dir, &dest_dir.join("entry")).await?;
         ensure_dir(&dest_dir).await?;
+        let managed = Self::managed_paths_set(&instance_dir).await;
 
         for src in source_paths {
             let Some(name_os) = src.file_name() else {
@@ -1665,9 +1791,232 @@ impl LauncherService {
             let name = name_os.to_string_lossy().into_owned();
             let safe_name = Self::validate_addon_filename(&name)?;
             let dst = dest_dir.join(safe_name);
-            tokio::fs::copy(&src, &dst).await?;
+            let lower = safe_name.to_ascii_lowercase();
+            let active = lower.strip_suffix(".disabled").unwrap_or(&lower);
+            if !Self::is_valid_addon_entry(category, safe_name, false)
+                || !tokio::fs::symlink_metadata(&src).await?.is_file()
+                || managed.contains(&format!("{folder}/{active}"))
+            {
+                return Err(LauncherError::new(ErrorCode::Filesystem, "Нельзя импортировать файл",
+                    format!("«{safe_name}» не подходит для этой папки или входит в основу сборки.")));
+            }
+            let mut input = tokio::fs::File::open(&src).await?;
+            let mut output = tokio::fs::File::create_new(&dst).await.map_err(|err| {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    LauncherError::new(ErrorCode::Conflict, "Файл уже существует",
+                        format!("«{safe_name}» сохранён без изменений. Переименуйте импортируемый файл."))
+                } else { err.into() }
+            })?;
+            let result: std::io::Result<()> = async {
+                tokio::io::copy(&mut input, &mut output).await?;
+                output.sync_all().await
+            }.await;
+            if let Err(err) = result {
+                drop(output);
+                let _ = tokio::fs::remove_file(&dst).await;
+                return Err(err.into());
+            }
         }
         self.list_pack_content(pack_key).await
+    }
+
+    pub(crate) async fn resolve_backup_dir(
+        instance_dir: &Path,
+        backup_name: &str,
+    ) -> AppResult<PathBuf> {
+        let trimmed = backup_name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains(':')
+            || trimmed.contains('\0')
+        {
+            return Err(LauncherError::new(
+                ErrorCode::Filesystem,
+                "Некорректное имя резервной копии",
+                format!("Имя «{backup_name}» содержит недопустимые символы."),
+            ));
+        }
+        let backups_root = instance_dir.join(LAUNCHER_META_DIR).join("backups");
+        let candidate = backups_root.join(trimmed);
+        assert_real_inside(&backups_root, &candidate).await?;
+        let meta = tokio::fs::symlink_metadata(&candidate).await.map_err(|_| {
+            LauncherError::new(
+                ErrorCode::Filesystem,
+                "Резервная копия не найдена",
+                format!("Папка «{trimmed}» отсутствует в {LAUNCHER_META_DIR}/backups."),
+            )
+        })?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(LauncherError::new(
+                ErrorCode::Filesystem,
+                "Некорректная резервная копия",
+                format!("«{trimmed}» не является обычной папкой резервной копии."),
+            ));
+        }
+        Ok(candidate)
+    }
+
+    async fn collect_backup_files(backup_dir: &Path) -> AppResult<Vec<String>> {
+        let mut rel_files = Vec::new();
+        let mut stack = vec![backup_dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let mut rd = tokio::fs::read_dir(&cur).await?;
+            while let Some(entry) = rd.next_entry().await? {
+                let path = entry.path();
+                let meta = tokio::fs::symlink_metadata(&path).await?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() {
+                    let rel = path
+                        .strip_prefix(backup_dir)
+                        .map_err(|_| {
+                            LauncherError::new(
+                                ErrorCode::Filesystem,
+                                "Некорректный путь файла в резервной копии",
+                                path.display().to_string(),
+                            )
+                        })?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if let Some(reason) = check_relative_path(&rel) {
+                        return Err(LauncherError::new(
+                            ErrorCode::Filesystem,
+                            "Некорректный путь файла в резервной копии",
+                            format!("{rel}: {reason}"),
+                        ));
+                    }
+                    rel_files.push(rel);
+                }
+            }
+        }
+        rel_files.sort();
+        Ok(rel_files)
+    }
+
+    pub async fn restore_pack_backup(
+        &self,
+        pack_key: &str,
+        backup_name: &str,
+    ) -> AppResult<BackupRestoreResult> {
+        let (_cancel, _guard) = self.acquire_op(pack_key)?;
+        let _library = self.lock_library(pack_key, false).await?;
+        let instance_dir = self.instance_dir_for_pack(pack_key).await?;
+        let backup_dir = Self::resolve_backup_dir(&instance_dir, backup_name).await?;
+        let rel_files = Self::collect_backup_files(&backup_dir).await?;
+        if rel_files.is_empty() {
+            return Err(LauncherError::new(
+                ErrorCode::Filesystem,
+                "Резервная копия пуста",
+                format!("В папке «{backup_name}» нет файлов для восстановления."),
+            ));
+        }
+
+        let safety_name = crate::restore::restore(&instance_dir, &backup_dir, &rel_files, &_cancel).await?;
+        let restored_files = rel_files.len();
+        self.log.info("backup", format!("Восстановлено файлов из «{backup_name}» — {restored_files}"));
+
+        let content = self.list_pack_content(pack_key).await?;
+        Ok(BackupRestoreResult {
+            restored_files,
+            safety_backup_name: safety_name,
+            content,
+        })
+    }
+
+    pub async fn delete_pack_backup(
+        &self,
+        pack_key: &str,
+        backup_name: &str,
+    ) -> AppResult<PackContentView> {
+        let (_cancel, _guard) = self.acquire_op(pack_key)?;
+        let _library = self.lock_library(pack_key, false).await?;
+        let instance_dir = self.instance_dir_for_pack(pack_key).await?;
+        let backup_dir = Self::resolve_backup_dir(&instance_dir, backup_name).await?;
+        tokio::fs::remove_dir_all(&backup_dir).await?;
+        self.log.info(
+            "backup",
+            format!("Удалена резервная копия «{backup_name}» для {pack_key}"),
+        );
+        self.list_pack_content(pack_key).await
+    }
+
+    pub async fn export_crash_bundle_zip(&self, pack_key: &str) -> AppResult<(String, Vec<u8>)> {
+        let settings = self.settings_store.load().await?;
+        let instance_dir = self.instance_dir_for_pack(pack_key).await?;
+        let pack_view = {
+            let cat = self.catalog.lock().await;
+            cat.all_entries()
+                .into_iter()
+                .find(|e| e.view.key == pack_key)
+                .map(|e| e.view)
+        };
+        let pack_name = pack_view
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| pack_key.to_string());
+        let minecraft = pack_view
+            .as_ref()
+            .map(|p| p.minecraft.clone())
+            .unwrap_or_else(|| "неизвестно".to_string());
+        let loader = match pack_view.as_ref().map(|p| &p.loader) {
+            Some(crate::types::Loader::Vanilla) => "Vanilla".to_string(),
+            Some(crate::types::Loader::Fabric { version }) => format!("Fabric {version}"),
+            Some(crate::types::Loader::Forge { version }) => format!("Forge {version}"),
+            Some(crate::types::Loader::Neoforge { version }) => format!("NeoForge {version}"),
+            None => "неизвестно".to_string(),
+        };
+        let pack_version = pack_view
+            .as_ref()
+            .and_then(|p| p.installed_version.clone().or_else(|| Some(p.version.clone())))
+            .unwrap_or_else(|| "неизвестно".to_string());
+        let memory_mb = settings
+            .pack_overrides
+            .get(pack_key)
+            .and_then(|o| o.memory_mb)
+            .or(settings.default_memory_mb)
+            .unwrap_or_else(|| compute_default_memory_mb(total_system_memory_mb()));
+
+        let managed = Self::managed_paths_set(&instance_dir).await;
+        let javas = discover_java_installations(Path::new(&settings.install_dir)).await;
+        let crash = self.get_last_crash_report(pack_key);
+
+        let bytes = crate::crash_bundle::build_crash_bundle_zip(crate::crash_bundle::CrashBundleInput {
+            launcher_version: &self.launcher_version,
+            pack_key,
+            pack_name: &pack_name,
+            minecraft: &minecraft,
+            loader: &loader,
+            pack_version: &pack_version,
+            memory_mb,
+            instance_dir: &instance_dir,
+            managed_paths: &managed,
+            java_list: &javas,
+            crash: crash.as_ref(),
+            log: &self.log,
+        })
+        .await?;
+
+        let slug: String = pack_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let safe_slug = if slug.is_empty() { "pack" } else { slug };
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M").to_string();
+        let suggested_name = format!("crash-{safe_slug}-{stamp}.zip");
+        Ok((suggested_name, bytes))
     }
 
     pub async fn build_diagnostics_json(&self) -> AppResult<String> {

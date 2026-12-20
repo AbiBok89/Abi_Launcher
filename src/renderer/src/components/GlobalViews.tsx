@@ -8,13 +8,17 @@ import {
   FileArchive,
   FolderOpen,
   Globe,
+  Info,
   Monitor,
   Moon,
+  Palette,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Server,
+  SlidersHorizontal,
   Sun,
   Terminal,
   Trash2,
@@ -82,6 +86,7 @@ function appendJvmPreset(current: string, presetArgs: string): string {
 interface AllServersViewProps {
   packs: PackView[]
   serverStatuses: Record<string, ServerStatus>
+  serverCheckedAt?: Record<string, string>
   pingingServers: Record<string, boolean>
   onPingServer: (host: string, port?: number) => void
   onJoinPack: (packKey: string) => void
@@ -91,6 +96,7 @@ interface AllServersViewProps {
 export function AllServersView({
   packs,
   serverStatuses,
+  serverCheckedAt,
   pingingServers,
   onPingServer,
   onJoinPack,
@@ -165,12 +171,15 @@ export function AllServersView({
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400 font-mono-tabular">
                     <span>{addr}</span>
                     <span aria-hidden="true">·</span>
-                    {st ? (
+                    {isPinging ? (
+                      <span className="text-slate-500 font-sans">Проверка…</span>
+                    ) : st ? (
                       st.online ? (
-                        <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-sans font-medium">
+                        <span className="inline-flex flex-wrap items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-sans font-medium">
                           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                           Онлайн · {st.playersOnline ?? '?'}/{st.playersMax ?? '?'} игроков
                           {st.latencyMs !== null ? ` · ${st.latencyMs} мс` : ''}
+                          {st.version ? ` · ${st.version}` : ''}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 text-rose-600 dark:text-rose-400 font-sans font-medium">
@@ -180,6 +189,11 @@ export function AllServersView({
                       )
                     ) : (
                       <span className="text-slate-500 font-sans">Не проверен</span>
+                    )}
+                    {serverCheckedAt?.[sKey] && (
+                      <span className="text-[11px] text-slate-400 font-sans">
+                        · проверено в {serverCheckedAt[sKey]}
+                      </span>
                     )}
                   </div>
                 </div>
@@ -249,6 +263,8 @@ interface GlobalSettingsViewProps {
   onOpenReleasePage: () => Promise<void>
   onOpenConsole: () => void
   onToast: (message: string, tone?: 'info' | 'ok' | 'warn') => void
+  reducedMotion?: boolean
+  onToggleReducedMotion?: (enabled: boolean) => void
 }
 
 export function GlobalSettingsView({
@@ -275,7 +291,9 @@ export function GlobalSettingsView({
   onInstallUpdate,
   onOpenReleasePage,
   onOpenConsole,
-  onToast
+  onToast,
+  reducedMotion,
+  onToggleReducedMotion
 }: GlobalSettingsViewProps) {
   const systemMemMb = appInfo?.totalMemoryMb ?? 16384
   const sliderMax = Math.max(4096, Math.min(32768, Math.floor(systemMemMb / 512) * 512))
@@ -287,6 +305,51 @@ export function GlobalSettingsView({
   const [jvmArgsInput, setJvmArgsInput] = useState(settings.extraJvmArgs)
   const [javaInput, setJavaInput] = useState(settings.javaPath ?? '')
   const [catalogUrlInput, setCatalogUrlInput] = useState(settings.catalogUrl)
+  const [settingsCategory, setSettingsCategory] = useState<
+    'all' | 'appearance' | 'network' | 'minecraft' | 'java' | 'diagnostics' | 'about'
+  >('all')
+  const [settingsQuery, setSettingsQuery] = useState('')
+
+  const matchesSection = (
+    cat: 'appearance' | 'network' | 'minecraft' | 'java' | 'diagnostics' | 'about',
+    keywords: string
+  ) => {
+    if (settingsCategory !== 'all' && settingsCategory !== cat) return false
+    const q = settingsQuery.trim().toLowerCase()
+    if (!q) return true
+    return keywords.toLowerCase().includes(q)
+  }
+
+  const showAbout = matchesSection(
+    'about',
+    'о программе версия abilauncher папка профиль ос память автообновление'
+  )
+  const showAppearance = matchesSection(
+    'appearance',
+    'внешний вид поведение тема тёмная светлая системная после запуска окно размер sha-256 проверка файлов discord rich presence'
+  )
+  const showNetwork = matchesSection(
+    'network',
+    'сеть подключение сервисы зеркало маршрут abiclub cloudflare прямой ip github каталог репозитории источники сборок catalog.json'
+  )
+  const showMinecraft = matchesSection(
+    'minecraft',
+    'память озу ram minecraft разрешение окна fullscreen полноэкранный папка сборок installdir jvm аргументы пресет aikar zgc стандартный'
+  )
+  const showJava = matchesSection(
+    'java',
+    'java runtime версия путь автоматически найти проверить'
+  )
+  const showDiagnostics = matchesSection(
+    'diagnostics',
+    'диагностика журнал логи экспорт отчёт консоль json'
+  )
+  const anyVisible =
+    showAbout || showAppearance || showNetwork || showMinecraft || showJava || showDiagnostics
+  const recommendedDefaultMem = Math.min(
+    8192,
+    Math.max(4096, Math.floor((systemMemMb * 0.5) / 512) * 512)
+  )
 
   useEffect(() => {
     setMemoryInput(activeDefaultMem)
@@ -324,7 +387,7 @@ export function GlobalSettingsView({
       : 0
 
   return (
-    <div className="p-6 max-w-4xl space-y-8">
+    <div className="p-6 max-w-4xl space-y-6">
       <div className="border-b border-slate-200 dark:border-slate-800 pb-4">
         <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
           Глобальные настройки лаунчера
@@ -335,7 +398,81 @@ export function GlobalSettingsView({
         </p>
       </div>
 
-      {/* Launcher self-updater */}
+      {/* Search & Category Tabs */}
+      <div className="space-y-3">
+        <div className="relative max-w-md">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={settingsQuery}
+            onChange={(e) => setSettingsQuery(e.target.value)}
+            aria-label="Поиск по настройкам"
+            placeholder="Поиск по настройкам (ОЗУ, Java, зеркало, тема, JVM)…"
+            className="w-full pl-8 pr-8 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0e1521] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+          />
+          {settingsQuery && (
+            <button
+              type="button"
+              onClick={() => setSettingsQuery('')}
+              aria-label="Очистить поиск настроек"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Категории настроек">
+          {(
+            [
+              ['all', 'Все разделы', SlidersHorizontal],
+              ['appearance', 'Внешний вид', Palette],
+              ['network', 'Сеть и каталог', Globe],
+              ['minecraft', 'Память и Minecraft', Monitor],
+              ['java', 'Java', Cpu],
+              ['diagnostics', 'Диагностика', Terminal],
+              ['about', 'О программе', Info]
+            ] as const
+          ).map(([id, label, Icon]) => {
+            const active = settingsCategory === id
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSettingsCategory(id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 font-semibold'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {!anyVisible && (
+        <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2">
+          <div>По запросу «{settingsQuery}» ничего не найдено.</div>
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsQuery('')
+              setSettingsCategory('all')
+            }}
+            className="text-emerald-700 dark:text-emerald-400 font-medium hover:underline"
+          >
+            Сбросить фильтр
+          </button>
+        </div>
+      )}
+
+      {showAbout && (
       <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] space-y-3.5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -343,7 +480,7 @@ export function GlobalSettingsView({
               Обновление AbiLauncher (GitHub Releases)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5">
-              v{updateState?.currentVersion ?? appInfo?.version ?? '0.4.0'} ·{' '}
+              v{updateState?.currentVersion ?? appInfo?.version ?? '0.6.0'} ·{' '}
               {updateState?.installMode === 'portable'
                 ? 'Portable (.exe)'
                 : updateState?.installMode === 'installer'
@@ -499,8 +636,10 @@ export function GlobalSettingsView({
           <span>Автоматически проверять и устанавливать обновления AbiLauncher при запуске</span>
         </label>
       </section>
+      )}
 
       {/* Theme & Behavior */}
+      {showAppearance && (
       <section className="space-y-4">
         <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
           Внешний вид и поведение
@@ -576,17 +715,6 @@ export function GlobalSettingsView({
           <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer">
             <input
               type="checkbox"
-              checked={settings.autoJoinServer}
-              onChange={(e) =>
-                void runAction(() => onUpdateSettings({ autoJoinServer: e.target.checked }))
-              }
-              className="accent-emerald-600 dark:accent-emerald-500"
-            />
-            <span>Автоподключение к серверу сборки при запуске</span>
-          </label>
-          <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer">
-            <input
-              type="checkbox"
               checked={settings.fullVerifyOnLaunch}
               onChange={(e) =>
                 void runAction(() => onUpdateSettings({ fullVerifyOnLaunch: e.target.checked }))
@@ -612,12 +740,38 @@ export function GlobalSettingsView({
             />
             <span>Discord Rich Presence (показывать статус лаунчера и текущей сборки в Discord)</span>
           </label>
+          {onToggleReducedMotion && (
+            <label className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(reducedMotion)}
+                onChange={(e) => {
+                  onToggleReducedMotion(e.target.checked)
+                  onToast(
+                    e.target.checked
+                      ? 'Анимации интерфейса уменьшены'
+                      : 'Стандартные анимации включены',
+                    'info'
+                  )
+                }}
+                className="accent-emerald-600 dark:accent-emerald-500"
+              />
+              <span>Уменьшить анимации интерфейса</span>
+            </label>
+          )}
+        </div>
+        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+          Горячие клавиши: <kbd className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 font-mono-tabular">Ctrl+K</kbd> библиотека ·{' '}
+          <kbd className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 font-mono-tabular">Ctrl+J</kbd> загрузки ·{' '}
+          <kbd className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 font-mono-tabular">Ctrl+`</kbd> консоль ·{' '}
+          <kbd className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 font-mono-tabular">Ctrl+,</kbd> настройки ·{' '}
+          <kbd className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 font-mono-tabular">Esc</kbd> закрыть панель
         </div>
       </section>
-
-      <hr className="border-slate-200 dark:border-slate-800" />
+      )}
 
       {/* Network Route & Mirror Selection */}
+      {showNetwork && (
       <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
@@ -704,10 +858,10 @@ export function GlobalSettingsView({
           </div>
         </div>
       </section>
-
-      <hr className="border-slate-200 dark:border-slate-800" />
+      )}
 
       {/* Memory, Resolution & Install Dir */}
+      {showMinecraft && (
       <section className="space-y-5">
         <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
           Память, разрешение окна и папка данных
@@ -715,13 +869,30 @@ export function GlobalSettingsView({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] space-y-2.5">
-            <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline justify-between gap-2">
               <label className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 Выделяемая ОЗУ по умолчанию
               </label>
-              <span className="font-mono-tabular text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                {memoryInput} МБ ({formatMemoryGb(memoryInput)})
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono-tabular text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  {memoryInput} МБ ({formatMemoryGb(memoryInput)})
+                </span>
+                <button
+                  type="button"
+                  title={`Сбросить к рекомендуемым ${formatMemoryGb(recommendedDefaultMem)}`}
+                  onClick={() => {
+                    setMemoryInput(recommendedDefaultMem)
+                    void runAction(
+                      () => onUpdateSettings({ defaultMemoryMb: recommendedDefaultMem }),
+                      `ОЗУ сброшено к рекомендуемым ${formatMemoryGb(recommendedDefaultMem)}`
+                    )
+                  }}
+                  className="p-1 rounded text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400"
+                  aria-label="Сбросить ОЗУ к рекомендуемому значению"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              </div>
             </div>
             <input
               type="range"
@@ -841,7 +1012,7 @@ export function GlobalSettingsView({
               type="text"
               readOnly
               value={settings.installDir}
-              className="flex-1 px-3 py-2 text-xs font-mono-tabular rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+              className="min-w-0 flex-1 px-3 py-2 text-xs font-mono-tabular rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
             />
             <button
               type="button"
@@ -894,13 +1065,18 @@ export function GlobalSettingsView({
               <option value="aikar">Оптимизированный для модпаков (Aikar)</option>
               <option value="zgc">Минимум фризов (ZGC, от 8 ГБ ОЗУ)</option>
             </select>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
               {(settings.jvmPreset ?? 'standard') === 'aikar'
                 ? 'Флаги Aikar (G1GC) уменьшают подвисания при сборке мусора в тяжёлых модпаках.'
                 : (settings.jvmPreset ?? 'standard') === 'zgc'
                   ? 'Поколенческий ZGC минимизирует микрофризы (рекомендуется от 8 ГБ ОЗУ и Java 21+).'
                   : 'Базовые флаги запуска без агрессивной настройки сборщика мусора.'}
             </p>
+            {(settings.jvmPreset ?? 'standard') === 'zgc' && memoryInput < 8192 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                Внимание: выбран пресет ZGC, но выделено меньше 8 ГБ ОЗУ — лучше увеличить память или выбрать Aikar/Стандартный.
+              </p>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -940,14 +1116,29 @@ export function GlobalSettingsView({
                 {preset.label}
               </button>
             ))}
+            {jvmArgsInput.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setJvmArgsInput('')
+                  void runAction(
+                    () => onUpdateSettings({ extraJvmArgs: '' }),
+                    'Дополнительные JVM-аргументы очищены'
+                  )
+                }}
+                className="px-2.5 py-1 text-[11px] font-medium rounded-md text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+              >
+                Очистить
+              </button>
+            )}
           </div>
           </div>
         </div>
       </section>
-
-      <hr className="border-slate-200 dark:border-slate-800" />
+      )}
 
       {/* Java Runtime */}
+      {showJava && (
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -1044,10 +1235,10 @@ export function GlobalSettingsView({
           </div>
         )}
       </section>
-
-      <hr className="border-slate-200 dark:border-slate-800" />
+      )}
 
       {/* Catalog & Custom Repos */}
+      {showNetwork && (
       <section className="space-y-4">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
@@ -1118,10 +1309,10 @@ export function GlobalSettingsView({
           ))}
         </div>
       </section>
-
-      <hr className="border-slate-200 dark:border-slate-800" />
+      )}
 
       {/* Diagnostics */}
+      {showDiagnostics && (
       <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
@@ -1156,6 +1347,7 @@ export function GlobalSettingsView({
           </button>
         </div>
       </section>
+      )}
     </div>
   )
 }

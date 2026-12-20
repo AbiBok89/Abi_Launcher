@@ -128,12 +128,29 @@ pub async fn remove_quiet(p: &Path) {
     }
 }
 
+/// Read only the requested window, even for multi-gigabyte crash logs.
+pub async fn read_window(path:&Path, limit:usize, tail:bool) -> Option<(Vec<u8>,bool)> {
+    use tokio::io::{AsyncReadExt,AsyncSeekExt};
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !meta.is_file() {return None;}
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let size = file.metadata().await.ok()?.len();
+    let truncated = size > limit as u64;
+    if tail && truncated {
+        file.seek(std::io::SeekFrom::Start(size-limit as u64)).await.ok()?;
+    }
+    let mut bytes = Vec::with_capacity(size.min(limit as u64) as usize);
+    file.take(limit as u64).read_to_end(&mut bytes).await.ok()?;
+    Some((bytes, truncated))
+}
+
 pub async fn rename_with_retry(from: &Path, to: &Path) -> AppResult<()> {
     let mut last_err: Option<std::io::Error> = None;
     for i in 0..6 {
         match tokio::fs::rename(from, to).await {
             Ok(()) => return Ok(()),
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound { return Err(e.into()); }
                 last_err = Some(e);
                 if i < 5 {
                     tokio::time::sleep(std::time::Duration::from_millis(80 * (i + 1) as u64)).await;
@@ -142,24 +159,9 @@ pub async fn rename_with_retry(from: &Path, to: &Path) -> AppResult<()> {
             }
         }
     }
-    // Если rename упёрся в существование целевого файла на Windows или cross-device — пробуем copy+unlink
-    if let Some(parent) = to.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let _ = tokio::fs::remove_file(to).await;
-    match tokio::fs::rename(from, to).await {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            if tokio::fs::copy(from, to).await.is_ok() {
-                let _ = tokio::fs::remove_file(from).await;
-                Ok(())
-            } else {
-                Err(LauncherError::from(last_err.unwrap_or_else(|| {
-                    std::io::Error::other("rename failed")
-                })))
-            }
-        }
-    }
+    // All callers stage on the same volume. Never unlink a working file
+    // when replacement fails (missing source, sharing violation, full disk).
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")).into())
 }
 
 pub async fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, data: &T) -> AppResult<()> {
@@ -240,7 +242,7 @@ pub async fn assert_free_space(target_dir: &Path, required_bytes: u64) -> AppRes
 }
 
 #[cfg(windows)]
-fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
@@ -266,6 +268,6 @@ fn free_disk_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn free_disk_bytes(_path: &Path) -> Option<u64> {
+pub fn free_disk_bytes(_path: &Path) -> Option<u64> {
     None
 }

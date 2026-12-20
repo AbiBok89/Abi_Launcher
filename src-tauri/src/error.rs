@@ -157,6 +157,7 @@ impl<T: Serialize> ResultDto<T> {
 pub struct CancelToken {
     aborted: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    pub(crate) transfer: Arc<crate::transfer::Transfer>,
 }
 
 impl CancelToken {
@@ -182,9 +183,10 @@ impl CancelToken {
     }
 
     pub async fn cancelled(&self) {
+        let notified = self.notify.notified();
         if self.is_aborted() {
             return;
         }
-        self.notify.notified().await;
+        notified.await;
     }
 }

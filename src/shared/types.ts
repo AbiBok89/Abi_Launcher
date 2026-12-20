@@ -79,6 +79,21 @@ export type PackStatus =
   | 'launching'
   | 'running'
 
+export interface UpdatePreview {
+  id: number
+  name: string
+  from: string
+  to: string
+  createdAt: string | null
+  download: number
+  required: number
+  added: string[]
+  replaced: string[]
+  removed: string[]
+  backups: string[]
+  kept: string[]
+}
+
 export interface PackView {
   key: string
   id: string
@@ -247,12 +262,28 @@ export interface PackAddonItem {
   source: PackAddonSource
   enabled: boolean
   sizeBytes: number
+  dependencies?: string[]
+  provides?: string[]
+  gameRange?: string
+  modId?: string
+  version?: string
+  author?: string
+  description?: string
+  packFormat?: number
+  loaderHint?: string
 }
 
 export interface PackBackupItem {
   name: string
   modifiedAt: string
   filesCount: number
+  sizeBytes: number
+}
+
+export interface BackupRestoreResult {
+  restoredFiles: number
+  safetyBackupName: string | null
+  content: PackContentView
 }
 
 export interface PackContentView {

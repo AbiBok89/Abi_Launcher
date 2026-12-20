@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { JobQueue, jobNames, type Job, type QueueItem } from './utils/jobs'
+import { UpdatePreviewDialog } from './components/UpdatePreview'
+import type { UpdatePreview } from '@shared/types'
+import { Library, GameCover, Brief } from './components/PlusHome'
+import { readFavorites, selectPack, remainingTime } from './utils/library'
+import { LibraryBig } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import {
   AlertTriangle,
@@ -58,7 +64,7 @@ import type {
   SmartCrashReport,
   UserError
 } from '@shared/types'
-import type { SystemTheme } from '../../preload/api'
+import type { AbiApi, SystemTheme } from '../../preload/api'
 import { AbiLogo } from './components/AbiLogo'
 import { AddRepoModal } from './components/AddRepoModal'
 import { ConflictModal } from './components/ConflictModal'
@@ -66,10 +72,10 @@ import { ConsoleDrawer, type PackCrashInfo } from './components/ConsoleDrawer'
 import { CrashReportModal } from './components/CrashReportModal'
 import { DownloadsDrawer, type CompletedTaskItem } from './components/DownloadsDrawer'
 import { ErrorBanner } from './components/ErrorBanner'
-import { AllServersView, GlobalSettingsView } from './components/GlobalViews'
+
 import { MarkdownContent } from './components/MarkdownContent'
 import { MemoryAllocationBar } from './components/MemoryAllocationBar'
-import { PackContentManager, type PackRepairSummary } from './components/PackContentManager'
+import type { PackRepairSummary } from './components/PackContentManager'
 import { PackCover } from './components/PackCover'
 import { AuthAccountCard } from './components/AuthAccountCard'
 import { AuthLoginModal } from './components/AuthLoginModal'
@@ -90,8 +96,21 @@ import {
   requiredJavaMajorForMinecraft
 } from './utils/format'
 
-type MainView = 'pack' | 'servers' | 'settings'
+const AllServersView = lazy(() => import('./components/GlobalViews').then(m => ({ default: m.AllServersView })))
+const GlobalSettingsView = lazy(() => import('./components/GlobalViews').then(m => ({ default: m.GlobalSettingsView })))
+const PackContentManager = lazy(() => import('./components/PackContentManager').then(m => ({ default: m.PackContentManager })))
+
+type MainView = 'library' | 'pack' | 'servers' | 'settings'
 type PackSubTab = 'overview' | 'news' | 'settings' | 'files'
+
+type PlayOptions = NonNullable<Parameters<AbiApi['playPack']>[1]>
+
+interface AuthPrompt {
+  open: boolean
+  mode: 'login' | 'add' | 'relogin'
+  initialLogin?: string
+  play?: { packKey: string; options: PlayOptions }
+}
 
 interface ToastItem {
   id: string
@@ -121,12 +140,29 @@ export function App() {
   const [packTab, setPackTab] = useState<PackSubTab>('overview')
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('plus.reducedMotion') === '1'
+    } catch {
+      return false
+    }
+  })
+  const handleToggleReducedMotion = useCallback((next: boolean) => {
+    setReducedMotion(next)
+    try {
+      window.localStorage.setItem('plus.reducedMotion', next ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+  }, [])
   const [addRepoOpen, setAddRepoOpen] = useState(false)
-  const [authModalState, setAuthModalState] = useState<{
-    open: boolean
-    mode: 'login' | 'add' | 'relogin'
-    initialLogin?: string
-  }>({ open: false, mode: 'login' })
+  const [authModalState, showAuthPrompt] = useState<AuthPrompt>({ open: false, mode: 'login' })
+  // An IPC login can finish after its dialog was dismissed or replaced.
+  const currentPrompt = useRef(authModalState)
+  const setAuthModalState = useCallback((prompt: AuthPrompt) => {
+    currentPrompt.current = prompt
+    showAuthPrompt(prompt)
+  }, [])
   const [authConfig, setAuthConfig] = useState<AuthConfig>({
     siteUrl: 'https://abiclub.of.by',
     yggdrasilUrl: 'https://abiclub.of.by/api/yggdrasil',
@@ -144,6 +180,7 @@ export function App() {
   const [conflictModal, setConflictModal] = useState<{
     packKey: string
     mode: 'install' | 'play'
+    joinServer?: boolean
   } | null>(null)
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null)
@@ -151,12 +188,61 @@ export function App() {
   const [systemTheme, setSystemTheme] = useState<SystemTheme>('dark')
   const [catalog, setCatalog] = useState<CatalogResult | null>(null)
   const [loadingCatalog, setLoadingCatalog] = useState(false)
-  const [selectedPackKey, setSelectedPackKey] = useState<string | null>(null)
+  const [selectedPackKey, setSelectedPackKey] = useState<string | null>(()=>{try {return localStorage.getItem('plus.selected')} catch {return null}})
+  const [stars,setStars]=useState<string[]>(readFavorites)
+  const [article,setArticle]=useState<string>()
+  const scroll=useRef<HTMLDivElement>(null)
+  const [checkingAccount,setCheckingAccount]=useState(true)
+  const [starting,setStarting]=useState<string|null>(null)
+  const startLock=useRef(false)
+  const star=(key:string)=>{
+    const next=stars.includes(key)?stars.filter(k=>k!==key):[...stars,key]
+    setStars(next)
+    try { localStorage.setItem('plus.favorites',JSON.stringify(next)) } catch { /* memory only */ }
+  }
+  useEffect(()=>{if(selectedPackKey)try {localStorage.setItem('plus.selected',selectedPackKey)} catch {/* memory only */}},[selectedPackKey])
+  useEffect(()=>{scroll.current?.scrollTo(0,0)},[packTab,selectedPackKey,mainView])
+  const showPack=(key:string)=>{setActionError(null);setSelectedPackKey(key);setMainView('pack');setPackTab('overview');setArticle(undefined)}
+
   const [progressByPack, setProgressByPack] = useState<Record<string, ProgressEvent>>({})
+  const [queued, setQueued] = useState<QueueItem[]>([])
+  const [queue] = useState(() => new JobQueue(setQueued))
+  const lastJobs = useRef(new Map<string, Job>())
+  const [paused, setPaused] = useState<Record<string, boolean>>({})
+  const [limitKib, setLimitKib] = useState(() => {
+    try { return Number(localStorage.getItem('plus.speed')) || 0 } catch { return 0 }
+  })
+  useEffect(() => {
+    void window.abi.transfer?.({limitKib})
+    try { localStorage.setItem('plus.speed', String(limitKib)) } catch { /* session only */ }
+  }, [limitKib])
   const [completedTasks, setCompletedTasks] = useState<CompletedTaskItem[]>([])
   const [javaList, setJavaList] = useState<JavaInfoView[]>([])
   const [serverStatuses, setServerStatuses] = useState<Record<string, ServerStatus>>({})
+  const [serverCheckedAt, setServerCheckedAt] = useState<Record<string, string>>({})
   const [pingingServers, setPingingServers] = useState<Record<string, boolean>>({})
+  const [freeDiskBytes, setFreeDiskBytes] = useState<number | null>(null)
+  const [newsOnlyUnread, setNewsOnlyUnread] = useState(false)
+  const [readNewsIds, setReadNewsIds] = useState<string[]>(() => {
+    try {
+      const raw: unknown = JSON.parse(window.localStorage.getItem('plus.news.read') || '[]')
+      return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string') : []
+    } catch {
+      return []
+    }
+  })
+  const markNewsRead = useCallback((ids: string[]) => {
+    if (!ids.length) return
+    setReadNewsIds((prev) => {
+      const merged = Array.from(new Set([...prev, ...ids])).slice(-200)
+      try {
+        window.localStorage.setItem('plus.news.read', JSON.stringify(merged))
+      } catch {
+        /* ignore */
+      }
+      return merged
+    })
+  }, [])
   const [news, setNews] = useState<NewsResult | null>(null)
   const [loadingNews, setLoadingNews] = useState(false)
   const [logs, setLogs] = useState<LogEntry[]>([])
@@ -176,8 +262,8 @@ export function App() {
   const [checkingRoute, setCheckingRoute] = useState(false)
   const [repairingPackKey, setRepairingPackKey] = useState<string | null>(null)
   const [lastRepairByPack, setLastRepairByPack] = useState<Record<string, PackRepairSummary>>({})
+  const [preview, setPreview] = useState<UpdatePreview | null>(null)
   const [actionError, setActionError] = useState<UserError | null>(null)
-  const [copiedAddr, setCopiedAddr] = useState<string | null>(null)
   const [packJvmInput, setPackJvmInput] = useState('')
   const [toasts, setToasts] = useState<ToastItem[]>([])
 
@@ -190,6 +276,30 @@ export function App() {
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id))
     }, 3400)
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      const target = e.target as HTMLElement | null
+      if (target && target.closest('input, textarea, select, [contenteditable="true"]')) return
+      const key = e.key.toLowerCase()
+      if (key === 'k' || key === 'l') {
+        e.preventDefault()
+        setMainView('library')
+      } else if (key === ',') {
+        e.preventDefault()
+        setMainView('settings')
+      } else if (key === 'j') {
+        e.preventDefault()
+        setDownloadsOpen((v) => !v)
+      } else if (e.key === '`') {
+        e.preventDefault()
+        setConsoleOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   // Sync theme to documentElement (both .dark class for Tailwind v4 and data-theme)
@@ -205,6 +315,14 @@ export function App() {
     try {
       const status = unwrap(await window.abi.pingServer(host, port))
       setServerStatuses((prev) => ({ ...prev, [key]: status }))
+      setServerCheckedAt((prev) => ({
+        ...prev,
+        [key]: new Date().toLocaleTimeString('ru-RU', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        })
+      }))
     } catch {
       /* ignore */
     } finally {
@@ -224,6 +342,26 @@ export function App() {
     }
   }, [])
 
+  const [libraryIssue, setLibraryIssue] = useState<string | null>(null)
+  const checkLibrary = useCallback(async () => {
+    const result = await window.abi.libraryStatus?.()
+    if (result) setLibraryIssue(result.ok ? null : result.error.message)
+    if (!result || result.ok) {
+      const space = await window.abi.libraryFreeSpace?.().catch(() => null)
+      if (space && space.ok) setFreeDiskBytes(space.value)
+    } else {
+      setFreeDiskBytes(null)
+    }
+    return !result || result.ok
+  }, [])
+
+  useEffect(() => {
+    const onFocus = () => { void checkLibrary() }
+    onFocus()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [checkLibrary])
+
   const reloadCatalog = useCallback(async () => {
     setLoadingCatalog(true)
     try {
@@ -232,7 +370,7 @@ export function App() {
       packsRef.current = res.packs
       if (res.packs.length > 0) {
         setSelectedPackKey((cur) =>
-          cur && res.packs.some((p) => p.key === cur) ? cur : res.packs[0].key
+          selectPack(res.packs,cur)
         )
         for (const p of res.packs) {
           if (p.server && isAllowedServerHost(p.server.host)) {
@@ -254,8 +392,11 @@ export function App() {
   }, [])
 
   useEffect(() => {
+    let disposed = false
     void (async () => {
-      const [infoRes, settingsRes, themeRes, logsRes, updateRes, authCfgRes, authRes] =
+      void reloadCatalog()
+      const validating = window.abi.authValidateOrRefresh()
+      const [infoRes, settingsRes, themeRes, logsRes, updateRes, authCfgRes] =
         await Promise.all([
           window.abi.getAppInfo(),
           window.abi.getSettings(),
@@ -263,7 +404,7 @@ export function App() {
           window.abi.getLogs(),
           window.abi.getLauncherUpdateState(),
           window.abi.getAuthConfig(),
-          window.abi.authValidateOrRefresh()
+
         ])
       if (infoRes.ok) setAppInfo(infoRes.value)
       if (settingsRes.ok) setSettings(settingsRes.value)
@@ -271,20 +412,13 @@ export function App() {
       if (logsRes.ok) setLogs(logsRes.value)
       if (updateRes.ok) setUpdateState(updateRes.value)
       if (authCfgRes.ok) setAuthConfig(authCfgRes.value)
-      if (authRes.ok) {
-        setAuthState(authRes.value)
-        const active =
-          authRes.value.accounts.find((a) => a.uuid === authRes.value.activeUuid) ??
-          authRes.value.accounts[0] ??
-          null
-        if (!active) {
-          setAuthModalState({ open: true, mode: 'login' })
-        } else if (active.expired) {
-          setAuthModalState({ open: true, mode: 'relogin', initialLogin: active.username })
-        }
-      } else {
-        setAuthModalState({ open: true, mode: 'login' })
-      }
+      void validating.then(authRes=>{
+        if (disposed) return
+        if(authRes.ok) setAuthState(authRes.value)
+        const account=authRes.ok?(authRes.value.accounts.find(a=>a.uuid===authRes.value.activeUuid)??authRes.value.accounts[0]):null
+        if(!account)setAuthModalState({open:true,mode:'login'})
+        else if(account.expired)setAuthModalState({open:true,mode:'relogin',initialLogin:account.username})
+      }).finally(() => { if (!disposed) setCheckingAccount(false) })
       void window.abi.getAuthEndpointStatus().then((epRes) => {
         if (epRes.ok) setAuthEndpoint(epRes.value)
       })
@@ -295,7 +429,6 @@ export function App() {
         if (annRes.ok && annRes.value) setAnnouncement(annRes.value)
       })
       void refreshJava()
-      void reloadCatalog()
     })()
 
     const unsubTheme = window.abi.onSystemThemeChanged((t) => setSystemTheme(t))
@@ -305,6 +438,7 @@ export function App() {
         pushToast(`Устанавливается обновление v${st.latestVersion ?? ''} — перезапуск…`, 'ok')
       }
     })
+    const unsubPreview = window.abi.onUpdatePreview?.(setPreview)
     const unsubProgress = window.abi.onProgress((ev) => {
       progressRef.current = { ...progressRef.current, [ev.packKey]: ev }
       setProgressByPack((prev) => ({ ...prev, [ev.packKey]: ev }))
@@ -339,32 +473,6 @@ export function App() {
         ev.status === 'running'
       ) {
         const hadOp = progressRef.current[ev.packKey]
-        if (hadOp && (ev.status === 'ready' || ev.status === 'error' || ev.status === 'running')) {
-          const packName =
-            packsRef.current.find((p) => p.key === ev.packKey)?.name ?? ev.packKey
-          const actionText =
-            ev.status === 'error'
-              ? ev.lastError?.title ?? 'Ошибка операции'
-              : hadOp.operation === 'install'
-                ? 'Установка / обновление завершено'
-                : hadOp.operation === 'verify'
-                  ? 'Проверка файлов завершена'
-                  : 'Игра запущена'
-          setCompletedTasks((prev) => [
-            {
-              id: `${Date.now()}-${ev.packKey}`,
-              packName,
-              action: actionText,
-              finishedAt: new Date().toLocaleTimeString('ru-RU', {
-                hour: '2-digit',
-                minute: '2-digit'
-              }),
-              status: ev.status === 'error' ? 'error' : 'ok'
-            },
-            ...prev.slice(0, 14)
-          ])
-        }
-
         if (hadOp) {
           const nextProg = { ...progressRef.current }
           delete nextProg[ev.packKey]
@@ -431,15 +539,17 @@ export function App() {
     })
 
     return () => {
+      disposed = true
       unsubTheme()
       unsubUpdater()
+      unsubPreview?.()
       unsubProgress()
       unsubState()
       unsubGame()
       unsubLog()
       unsubGameCrashed()
     }
-  }, [refreshJava, reloadCatalog])
+  }, [refreshJava, reloadCatalog, setAuthModalState])
 
   const packs = catalog?.packs ?? []
   const selected = useMemo(
@@ -484,17 +594,17 @@ export function App() {
     [activeAuthSession]
   )
 
-  const openPromptForActiveAuth = useCallback(() => {
+  const openPromptForActiveAuth = useCallback((play?: AuthPrompt['play']) => {
     const rawActive =
       authState.accounts.find((a) => a.uuid === authState.activeUuid) ??
       authState.accounts[0] ??
       null
     if (rawActive?.expired) {
-      setAuthModalState({ open: true, mode: 'relogin', initialLogin: rawActive.username })
+      setAuthModalState({ open: true, mode: 'relogin', initialLogin: rawActive.username, play })
     } else {
-      setAuthModalState({ open: true, mode: 'login' })
+      setAuthModalState({ open: true, mode: 'login', play })
     }
-  }, [authState])
+  }, [authState, setAuthModalState])
 
   const refreshAuthEndpointStatus = useCallback(async () => {
     const [epRes, routeRes] = await Promise.all([
@@ -543,7 +653,7 @@ export function App() {
         void refreshAuthEndpointStatus()
       }
     },
-    [pushToast, refreshAuthEndpointStatus]
+    [pushToast, refreshAuthEndpointStatus, setAuthModalState]
   )
 
   const handleLogoutAccount = useCallback(
@@ -599,6 +709,7 @@ export function App() {
   const updateSettings = async (patch: Partial<Settings>) => {
     const next = unwrap(await window.abi.updateSettings(patch))
     setSettings(next)
+    if (patch.installDir !== undefined) await checkLibrary()
     if (patch.catalogUrl !== undefined || patch.installDir !== undefined) {
       void reloadCatalog()
     }
@@ -658,6 +769,9 @@ export function App() {
     const memoryOk = activeMemoryMb >= safeRecommendedMem
     const profileOk = Boolean(activeProfile)
 
+    const diskWarn = typeof freeDiskBytes === 'number' && freeDiskBytes < 5 * 1024 * 1024 * 1024
+    const diskCritical = typeof freeDiskBytes === 'number' && freeDiskBytes < 2 * 1024 * 1024 * 1024
+
     return {
       requiredJavaMajor,
       activeJavaMajor: matchedActiveJava?.majorVersion ?? null,
@@ -672,9 +786,11 @@ export function App() {
       systemMemoryMb: systemMemMb,
       memoryOk,
       profileOk,
-      allReady: javaOk && memoryOk && profileOk
+      freeDiskBytes,
+      diskOk: !diskWarn,
+      allReady: javaOk && memoryOk && profileOk && !diskCritical
     }
-  }, [activeProfile, javaList, selected, selectedOverride, settings, systemMemMb])
+  }, [activeProfile, freeDiskBytes, javaList, selected, selectedOverride, settings, systemMemMb])
 
   const applyPreflightFix = async (packKey: string, mode: 'java' | 'memory' | 'all') => {
     if (!selectedPreflight || !selected || selected.key !== packKey) return
@@ -716,11 +832,37 @@ export function App() {
     await reloadCatalog()
   }
 
+  const execute = async <T,>(job: Job, invoke: () => Promise<Result<T>>): Promise<Result<T>> => {
+    const { packKey, kind } = job
+    if (queue.has(packKey)) {
+      pushToast('Задача для этой сборки уже есть в загрузках', 'info')
+      return {ok:false, error:{code:'cancelled',title:'Повторное действие',message:'Задача уже запущена.'}}
+    }
+    const result = await queue.run(job, () => {
+      lastJobs.current.set(packKey, job)
+      return invoke()
+    })
+    setPaused(prev => ({...prev, [packKey]: false}))
+    if (!result.ok && ['conflict','no-profile'].includes(result.error.code)) return result
+    const status = result.ok ? 'ok' : result.error.code === 'cancelled' ? 'cancelled' : 'error'
+    const title = job.joinServer ? 'Вход на сервер' : jobNames[kind]
+    const action = result.ok ? (kind === 'play' ? 'Игра запущена' : title + ' · готово') :
+      title + ' · ' + (status === 'cancelled' ? 'отменено' : result.error.title)
+    const record: CompletedTaskItem = {
+      id: crypto.randomUUID(), job, packKey, action, status,
+      packName: packsRef.current.find(p => p.key === packKey)?.name ?? packKey,
+      finishedAt: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+    }
+    setCompletedTasks(prev => [record, ...prev.slice(0, 19)])
+    if (!result.ok && result.error.code === 'filesystem') void checkLibrary()
+    return result
+  }
+
   const handleCheckPack = async (packKey: string) => {
     setActionError(null)
-    const res = await window.abi.checkPack(packKey)
+    const res = await execute({packKey, kind: 'check'}, () => window.abi.checkPack(packKey))
     if (!res.ok) {
-      setActionError(res.error)
+      if (res.error.code !== "cancelled") setActionError(res.error)
     } else {
       pushToast('Проверка файлов завершена', 'ok')
     }
@@ -730,9 +872,9 @@ export function App() {
     setActionError(null)
     setRepairingPackKey(packKey)
     try {
-      const res = await window.abi.repairPack(packKey)
+      const res = await execute({packKey, kind: 'repair'}, () => window.abi.repairPack(packKey))
       if (!res.ok) {
-        setActionError(res.error)
+        if (res.error.code !== "cancelled") setActionError(res.error)
         return
       }
       const { pack, repairedFiles, totalChecked } = res.value
@@ -791,7 +933,8 @@ export function App() {
     resolutions?: Record<string, ConflictChoice>
   ): Promise<boolean> => {
     setActionError(null)
-    const res = await window.abi.installPack(packKey, resolutions)
+    const res = await execute({packKey, kind: 'install'}, () => window.abi.installPack(packKey, resolutions))
+    if (!res.ok && res.error.code === 'cancelled') return false
     if (!res.ok) {
       if (res.error.code === 'conflict') {
         setConflictModal({ packKey, mode: 'install' })
@@ -803,28 +946,21 @@ export function App() {
     return true
   }
 
-  const handlePlayPack = async (
-    packKey: string,
-    options?: { resolutions?: Record<string, ConflictChoice>; joinServer?: boolean }
-  ): Promise<boolean> => {
-    setActionError(null)
-    const res = await window.abi.playPack(packKey, options)
-    if (!res.ok) {
-      if (res.error.code === 'conflict') {
-        setConflictModal({ packKey, mode: 'play' })
-      } else if (res.error.code === 'no-profile') {
-        openPromptForActiveAuth()
-        void refreshAuthEndpointStatus()
-        pushToast('Войдите в аккаунт перед запуском игры', 'warn')
-      } else {
-        setActionError(res.error)
-      }
-      return false
+  const handlePlayPack = async (packKey: string, options: PlayOptions) => {
+    const res = await execute({packKey, kind: 'play', joinServer: options.joinServer}, () => window.abi.playPack(packKey, options))
+    if (res.ok || res.error.code === 'cancelled') return
+    if (res.error.code === 'conflict') {
+      setConflictModal({ packKey, mode: 'play', joinServer: options.joinServer })
+    } else if (res.error.code === 'no-profile') {
+      openPromptForActiveAuth({ packKey, options })
+      void refreshAuthEndpointStatus()
+      pushToast('Войдите в аккаунт перед запуском игры', 'warn')
+    } else {
+      setActionError(res.error)
     }
-    return true
   }
 
-  const handlePrimaryAction = async (pack: PackView, joinServer = false) => {
+  const runPack = async (pack: PackView, options: PlayOptions, signedIn: boolean) => {
     setActionError(null)
     if (pack.status === 'checking' || pack.status === 'downloading' || pack.status === 'launching') {
       return
@@ -833,20 +969,85 @@ export function App() {
       setConsoleOpen(true)
       return
     }
-    if (pack.status === 'conflict') {
-      setConflictModal({ packKey: pack.key, mode: pack.installedVersion ? 'play' : 'install' })
+    if (pack.status === 'conflict' && !options.resolutions) {
+      setConflictModal({
+        packKey: pack.key,
+        mode: pack.installedVersion ? 'play' : 'install',
+        joinServer: options.joinServer
+      })
       return
     }
     if (!pack.installedVersion) {
       await handleInstallPack(pack.key)
       return
     }
-    if (!activeProfile) {
-      openPromptForActiveAuth()
-      pushToast('Войдите в аккаунт перед запуском игры', 'warn')
+    if (!signedIn) {
+      openPromptForActiveAuth({ packKey: pack.key, options })
       return
     }
-    await handlePlayPack(pack.key, joinServer ? { joinServer: true } : undefined)
+    await handlePlayPack(pack.key, options)
+  }
+
+  const handlePrimaryAction = async (
+    pack: PackView,
+    options: PlayOptions = {},
+    signedIn = Boolean(activeProfile)
+  ) => {
+    if (startLock.current || checkingAccount || repairingPackKey === pack.key) return
+    startLock.current = true
+    setStarting(pack.key)
+    try {
+      await runPack(pack, { ...options, joinServer: options.joinServer === true }, signedIn)
+    } finally {
+      startLock.current = false
+      setStarting(null)
+    }
+  }
+
+  const retryJob = (job: Job) => {
+    const pack = packsRef.current.find(p => p.key === job.packKey)
+    if (!pack) return
+    setDownloadsOpen(false)
+    showPack(job.packKey)
+    switch (job.kind) {
+      case 'play':
+        if (!pack.installedVersion || (job.joinServer && !pack.server)) {
+          pushToast('Сборка или сервер больше недоступны. Проверьте библиотеку.', 'warn')
+          return
+        }
+        void handlePrimaryAction(pack, { joinServer: job.joinServer === true })
+        break
+      case 'install': void handleInstallPack(job.packKey); break
+      case 'repair': void handleRepairPack(job.packKey); break
+      case 'check': void handleCheckPack(job.packKey); break
+    }
+  }
+
+  const closeAuthPrompt = () => {
+    if (currentPrompt.current === authModalState) {
+      setAuthModalState({ open: false, mode: 'login' })
+    }
+  }
+
+  const handleLoginSuccess = (nextState: AuthState) => {
+    setAuthState(nextState)
+    void refreshAuthEndpointStatus()
+    if (currentPrompt.current !== authModalState) return
+
+    const { play } = authModalState
+    closeAuthPrompt()
+    const active = nextState.accounts.find(account => account.uuid === nextState.activeUuid)
+    if (!active || active.expired) return
+    pushToast(`Добро пожаловать, ${active.username}!`, 'ok')
+    if (!play) return
+
+    const pack = packsRef.current.find(item => item.key === play.packKey)
+    if (!pack?.installedVersion || pack.status === 'not-installed') {
+      pushToast('Сборка больше не установлена. Выберите её в библиотеке.', 'warn')
+      return
+    }
+    // The render that submitted the form still has the previous account.
+    void handlePrimaryAction(pack, play.options, true)
   }
 
   const handleOpenFolder = (packKey: string, subfolder?: PackSubfolder) => {
@@ -856,10 +1057,8 @@ export function App() {
   }
 
   const handleCopyAddress = (addr: string) => {
-    navigator.clipboard?.writeText(addr).catch(() => undefined)
-    setCopiedAddr(addr)
-    pushToast(`IP ${addr} скопирован в буфер`, 'info')
-    window.setTimeout(() => setCopiedAddr((cur) => (cur === addr ? null : cur)), 1600)
+    if(!navigator.clipboard) {pushToast(addr);return}
+    void navigator.clipboard.writeText(addr).then(()=>pushToast('Адрес сервера скопирован','ok'),()=>pushToast(addr))
   }
 
   const cycleTheme = () => {
@@ -928,7 +1127,12 @@ export function App() {
       announcement.updatedAt !== dismissedAnnouncementAt
   )
 
-  const primaryLabel = (pack: PackView) => {
+  const canJoin = !!selected?.server && isAllowedServerHost(selected.server.host)
+  const launchLabel = (pack: PackView) => {
+    if (checkingAccount) return 'Проверяем вход…'
+    if (!activeProfile && pack.installedVersion && !selectedIsBusy && pack.status !== 'conflict') {
+      return 'Войти и играть'
+    }
     switch (pack.status) {
       case 'not-installed':
         return 'Установить сборку'
@@ -943,7 +1147,7 @@ export function App() {
       case 'launching':
         return 'Запуск игры…'
       case 'running':
-        return 'Игра запущена'
+        return 'Открыть консоль'
       case 'error':
         return 'Повторить'
       case 'ready':
@@ -970,13 +1174,14 @@ export function App() {
     }
   }
 
+  const linkedKey = selected?.server ? serverKey(selected.server.host, selected.server.port) : ''
   const conflictPack = conflictModal
     ? packs.find((p) => p.key === conflictModal.packKey) ?? null
     : null
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="flex flex-col h-screen w-screen bg-[#edf2f8] dark:bg-[#080c12] text-slate-900 dark:text-slate-100 overflow-hidden relative">
+    <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
+      <div className={`plus-app flex flex-col h-screen w-screen bg-[#edf2f8] dark:bg-[#080c12] text-slate-900 dark:text-slate-100 overflow-hidden relative${reducedMotion ? ' plus-reduced-motion' : ''}`}>
         {/* Frameless Desktop Titlebar */}
         <header
           data-tauri-drag-region
@@ -994,7 +1199,7 @@ export function App() {
               data-tauri-drag-region
               className="text-xs font-mono-tabular text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0"
             >
-              v{appInfo?.version ?? '0.4.0'}
+              v{appInfo?.version ?? '0.6.0'}
             </span>
             {(updateState?.phase === 'downloading' || updateState?.phase === 'installing') && (
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-600/12 dark:bg-emerald-500/15 text-[11px] font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
@@ -1167,7 +1372,8 @@ export function App() {
         {/* Main Split Body */}
         <div className="flex flex-1 min-h-0 relative">
           {/* Left Pack-First Sidebar */}
-          <aside className="w-[264px] shrink-0 border-r border-slate-200 dark:border-slate-800/90 bg-white/80 dark:bg-[#0b111c] flex flex-col">
+          <aside className="pack-rail w-[264px] shrink-0 border-r border-slate-200 dark:border-slate-800/90 bg-white/80 dark:bg-[#0b111c] flex flex-col">
+            <button className="library-toggle" aria-pressed={mainView==='library'} onClick={()=>setMainView('library')}><LibraryBig size={18}/>Библиотека</button>
             <div className="px-4 pt-4 pb-2.5 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
                 Мои сборки ({packs.length})
@@ -1204,7 +1410,7 @@ export function App() {
                 </div>
               )}
 
-              {packs.map((pack) => {
+              {[...packs].sort((a,b)=>Number(stars.includes(b.key))-Number(stars.includes(a.key))).map((pack) => {
                 const isSelected = mainView === 'pack' && selected?.key === pack.key
                 const op = progressByPack[pack.key]
                 const opPct =
@@ -1215,11 +1421,11 @@ export function App() {
                 return (
                   <button
                     key={pack.key}
+                    aria-current={isSelected?"page":undefined}
                     type="button"
                     onClick={() => {
                       setActionError(null)
-                      setSelectedPackKey(pack.key)
-                      setMainView('pack')
+                      showPack(pack.key)
                     }}
                     className={`w-full text-left p-2.5 rounded-lg transition-colors flex items-start gap-3 ${
                       isSelected
@@ -1290,23 +1496,23 @@ export function App() {
                 className="w-full mt-2 px-3 py-2.5 rounded-lg border border-dashed border-slate-300 dark:border-slate-700/80 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-emerald-700 dark:hover:text-emerald-400 hover:border-emerald-500/50 transition-colors flex items-center justify-center gap-1.5"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Подключить репозиторий</span>
+                <span>Добавить сборку</span>
               </button>
             </nav>
 
             {/* Bottom Global Utilities */}
             <div className="p-2.5 border-t border-slate-200 dark:border-slate-800/90 space-y-1">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => setMainView('servers')}
-                  className={`flex-1 min-w-0 px-2.5 py-2 rounded-lg text-xs font-medium flex items-center justify-between gap-2 transition-colors ${
+                  className={`flex-1 min-w-0 px-2 py-2 rounded-lg text-xs font-medium flex items-center justify-between gap-1.5 transition-colors ${
                     mainView === 'servers'
                       ? 'bg-emerald-600/12 dark:bg-emerald-500/14 text-emerald-800 dark:text-emerald-300 font-semibold'
                       : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
                   }`}
                 >
-                  <span className="inline-flex items-center gap-2 truncate">
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
                     <Server className="w-4 h-4 shrink-0" />
                     <span className="truncate">Все серверы</span>
                   </span>
@@ -1324,9 +1530,9 @@ export function App() {
                         window.open('https://discord.gg/AmCY3MCvtw', '_blank', 'noopener,noreferrer')
                       })
                     }}
-                    className="w-8 h-8 shrink-0 rounded-lg border border-slate-200/80 dark:border-slate-800/90 bg-slate-100/70 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-[#5865F2]/50 hover:bg-[#5865F2]/12 hover:text-[#5865F2] dark:hover:text-[#7984F5] flex items-center justify-center transition-colors"
+                    className="w-7 h-7 shrink-0 rounded-lg border border-slate-200/80 dark:border-slate-800/90 bg-slate-100/70 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-[#5865F2]/50 hover:bg-[#5865F2]/12 hover:text-[#5865F2] dark:hover:text-[#7984F5] flex items-center justify-center transition-colors"
                   >
-                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                       <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.061 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z" />
                     </svg>
                   </button>
@@ -1341,9 +1547,9 @@ export function App() {
                         window.open('https://t.me/AbiBok_TFG', '_blank', 'noopener,noreferrer')
                       })
                     }}
-                    className="w-8 h-8 shrink-0 rounded-lg border border-slate-200/80 dark:border-slate-800/90 bg-slate-100/70 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-[#229ED9]/50 hover:bg-[#229ED9]/12 hover:text-[#229ED9] dark:hover:text-[#38BDF8] flex items-center justify-center transition-colors"
+                    className="w-7 h-7 shrink-0 rounded-lg border border-slate-200/80 dark:border-slate-800/90 bg-slate-100/70 dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-[#229ED9]/50 hover:bg-[#229ED9]/12 hover:text-[#229ED9] dark:hover:text-[#38BDF8] flex items-center justify-center transition-colors"
                   >
-                    <svg className="w-4 h-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                       <path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z" />
                     </svg>
                   </button>
@@ -1422,27 +1628,46 @@ export function App() {
 
           {/* Main Viewport */}
           <main className="flex-1 min-w-0 flex flex-col bg-[#f5f8fc] dark:bg-[#080c12]">
+            {libraryIssue && (
+              <div role="alert" className="flex flex-wrap items-center gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-3 text-xs text-amber-900 dark:text-amber-100">
+                <HardDrive size={18} aria-hidden />
+                <div className="min-w-0 flex-1 basis-52 break-words">
+                  <strong>Проверьте папку игр</strong>
+                  <p className="mt-1">{libraryIssue}</p>
+                </div>
+                <button className="underline" onClick={async () => {
+                  const result = await window.abi.libraryStatus?.(true)
+                  if (result && !result.ok) pushToast(result.error.message, 'warn')
+                }}>Открыть доступную папку</button>
+                <button className="rounded-lg border border-amber-500/50 px-3 py-2 font-semibold"
+                  onClick={async () => { if (await checkLibrary()) await reloadCatalog() }}>Повторить</button>
+              </div>
+            )}
+            {mainView==='library'&&<Library packs={packs} stars={stars} star={star} open={p=>showPack(p.key)} add={()=>setAddRepoOpen(true)} openFolder={packKey=>handleOpenFolder(packKey,'root')} play={(p,join)=>{showPack(p.key);void handlePrimaryAction(p,join?{joinServer:true}:undefined)}}/>}
             {mainView === 'servers' && (
               <div className="flex-1 overflow-y-auto">
-                <AllServersView
+                <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-400">Открываем раздел…</div>}>
+<AllServersView
                   packs={packs}
                   serverStatuses={serverStatuses}
+                  serverCheckedAt={serverCheckedAt}
                   pingingServers={pingingServers}
                   onPingServer={(h, p) => void pingOneServer(h, p)}
                   onJoinPack={(packKey) => {
-                    setSelectedPackKey(packKey)
-                    setMainView('pack')
+                    showPack(packKey)
                     const target = packs.find((p) => p.key === packKey)
-                    if (target) void handlePrimaryAction(target, true)
+                    if (target) void handlePrimaryAction(target, { joinServer: true })
                   }}
                   onToast={pushToast}
                 />
+</Suspense>
               </div>
             )}
 
             {mainView === 'settings' && settings && (
               <div className="flex-1 overflow-y-auto">
-                <GlobalSettingsView
+                <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-400">Открываем раздел…</div>}>
+<GlobalSettingsView
                   appInfo={appInfo}
                   settings={settings}
                   systemTheme={systemTheme}
@@ -1480,7 +1705,10 @@ export function App() {
                   }}
                   onOpenConsole={() => setConsoleOpen(true)}
                   onToast={pushToast}
+                  reducedMotion={reducedMotion}
+                  onToggleReducedMotion={handleToggleReducedMotion}
                 />
+</Suspense>
               </div>
             )}
 
@@ -1521,44 +1749,12 @@ export function App() {
 
             {mainView === 'pack' && selected && (
               <>
-                <div className="flex-1 overflow-y-auto">
-                  {/* Atmospheric Pack Hero Header */}
-                  <div className="relative h-48 w-full overflow-hidden border-b border-slate-200 dark:border-slate-800">
-                    <PackCover
-                      src={selected.coverDataUrl}
-                      alt={`Обложка сборки ${selected.name}`}
-                      name={selected.name}
-                      className="w-full h-full"
-                    />
-                    <div
-                      className="absolute inset-0 bg-gradient-to-t from-[#070b11] via-[#070b11]/65 to-[#070b11]/20"
-                      aria-hidden="true"
-                    />
-                    <div className="absolute inset-0 p-6 flex flex-col justify-end">
-                      <div className="max-w-3xl space-y-2">
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-300 font-mono-tabular">
-                          <span>Версия {selected.version}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>MC {selected.minecraft}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{formatLoader(selected.loader)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{selected.source.repo}</span>
-                        </div>
-
-                        <h1 className="text-2xl sm:text-3xl font-extrabold text-white tracking-tight leading-tight">
-                          {selected.name}
-                        </h1>
-
-                        {selected.summary && (
-                          <p className="text-xs sm:text-sm text-slate-200/90 max-w-2xl line-clamp-2">
-                            {selected.summary}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
+                <div ref={scroll} className="pack-scroll flex-1 overflow-y-auto">
+                  <GameCover p={selected} compact={packTab!=='overview'} stars={stars} star={star}
+                    label={launchLabel(selected)}
+                    busy={checkingAccount||starting!==null||repairingPackKey===selected.key}
+                    server={serverStatuses[linkedKey]} canJoin={canJoin}
+                    launch={joinServer => void handlePrimaryAction(selected, { joinServer })}/>
                   {/* Live Operation Strip */}
                   {selectedProgress && (
                     <div className="px-6 py-3 bg-emerald-600/[0.08] dark:bg-emerald-500/[0.1] border-b border-emerald-500/20 flex flex-wrap items-center justify-between gap-4">
@@ -1585,7 +1781,7 @@ export function App() {
                                 <span className="font-mono-tabular text-emerald-700 dark:text-emerald-400 font-semibold whitespace-nowrap shrink-0">
                                   {pct !== null ? `${pct}%` : '…'}
                                   {selectedProgress.speed > 0
-                                    ? ` · ${formatSpeed(selectedProgress.speed)}`
+                                    ? ` · ${formatSpeed(selectedProgress.speed)} ${remainingTime(selectedProgress)}`
                                     : ''}
                                 </span>
                               </div>
@@ -1623,7 +1819,7 @@ export function App() {
                   )}
 
                   {/* Contextual Pack Sub-Tabs */}
-                  <div className="px-6 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-[#0b111c]/80 flex items-center justify-between gap-4">
+                  <div className="plus-tabs px-6 border-b border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-[#0b111c]/80 flex items-center justify-between gap-4">
                     <nav className="flex items-center gap-6" aria-label="Разделы сборки">
                       {(
                         [
@@ -1648,7 +1844,7 @@ export function App() {
                           <button
                             key={tabId}
                             type="button"
-                            onClick={() => setPackTab(tabId)}
+                            onClick={() => {setArticle(undefined);setPackTab(tabId)}}
                             className={`relative py-3 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                               active
                                 ? 'text-emerald-700 dark:text-emerald-400'
@@ -1701,15 +1897,14 @@ export function App() {
                   </div>
 
                   {/* Contextual Tab Body */}
-                  <div className="p-6 max-w-4xl space-y-5">
+                  <div className="plus-content p-6 space-y-5">
                     {/* Offline / Cache Notice */}
                     {catalog?.fromCache && (
                       <div className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] flex flex-wrap items-center justify-between gap-3 text-xs">
                         <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-medium">
                           <WifiOff className="w-4 h-4 shrink-0" />
                           <span>
-                            GitHub недоступен — показан кэш. Установленные сборки можно запускать
-                            автономно.
+                            Показан сохранённый каталог. Для проверки обновлений перед запуском нужен доступ к GitHub.
                           </span>
                         </div>
                         <button
@@ -1726,13 +1921,13 @@ export function App() {
                     {actionError && (
                       <ErrorBanner
                         error={actionError}
-                        onRetry={() => void handlePrimaryAction(selected)}
+                        onRetry={() => retryJob(lastJobs.current.get(selected.key) ?? {kind: selected.installedVersion ? "play" : "install",packKey:selected.key})}
                       />
                     )}
                     {selected.lastError && !actionError && (
                       <ErrorBanner
                         error={selected.lastError}
-                        onRetry={() => void handlePrimaryAction(selected)}
+                        onRetry={() => retryJob(lastJobs.current.get(selected.key) ?? {kind: selected.installedVersion ? "play" : "install",packKey:selected.key})}
                       />
                     )}
 
@@ -1826,7 +2021,7 @@ export function App() {
                         {/* TAB: OVERVIEW */}
                         {packTab === 'overview' && (
                           <div className="space-y-6">
-                            {selectedPreflight && (
+                            {selectedPreflight && !selectedPreflight.allReady && (
                               <PreflightCard
                                 packName={selected.name}
                                 minecraftVersion={selected.minecraft}
@@ -1835,277 +2030,117 @@ export function App() {
                                 onFixJava={() => void applyPreflightFix(selected.key, 'java')}
                                 onFixMemory={() => void applyPreflightFix(selected.key, 'memory')}
                                 onFixAll={() => void applyPreflightFix(selected.key, 'all')}
-                                onSelectProfile={openPromptForActiveAuth}
+                                onSelectProfile={() => openPromptForActiveAuth()}
                               />
                             )}
 
-                            <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-                              {/* About + Folders */}
-                              <div className="lg:col-span-3 space-y-5">
-                                <section className="space-y-2">
-                                  <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                                    О сборке
-                                  </h2>
-                                  <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-line">
-                                    {selected.description || selected.summary || 'Описание не указано.'}
-                                  </p>
-                                  <div className="pt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-mono-tabular">
-                                    <span>
-                                      Рекомендуется {formatMemoryGb(selected.recommendedMemoryMb)} ОЗУ
-                                    </span>
-                                    <span aria-hidden="true">·</span>
-                                    <span>
-                                      {selected.source.official ? 'Официальный каталог' : 'Свой репозиторий'}
-                                    </span>
-                                  </div>
-                                  <div className="pt-1 flex flex-wrap items-center gap-2 text-xs">
-                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] text-slate-700 dark:text-slate-300 font-mono-tabular">
-                                      <Clock className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                                      <span>
-                                        Наиграно: {formatPlaytimeRu(selected.playtimeSeconds ?? 0)}
-                                      </span>
-                                    </span>
-                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] text-slate-600 dark:text-slate-400 font-mono-tabular">
-                                      <span>
-                                        Последний запуск:{' '}
-                                        {selected.lastPlayedAt
-                                          ? formatDateTimeRu(selected.lastPlayedAt)
-                                          : 'ещё не запускалась'}
-                                      </span>
-                                    </span>
-                                  </div>
-                                </section>
-
-                                <section className="space-y-2.5">
-                                  <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                    Быстрый доступ к папкам экземпляра
-                                  </h3>
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    {(
-                                      [
-                                        ['Корень', 'root', FolderOpen],
-                                        ['mods', 'mods', Package],
-                                        ['saves', 'saves', HardDrive],
-                                        ['screenshots', 'screenshots', Camera],
-                                        ['logs', 'logs', Terminal]
-                                      ] as Array<[string, PackSubfolder, typeof FolderOpen]>
-                                    ).map(([label, sub, Icon]) => (
-                                      <button
-                                        key={label}
-                                        type="button"
-                                        onClick={() => handleOpenFolder(selected.key, sub)}
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] text-slate-700 dark:text-slate-300 hover:border-emerald-500/50 hover:text-emerald-700 dark:hover:text-emerald-400 transition-colors"
-                                      >
-                                        <Icon className="w-3.5 h-3.5" />
-                                        <span>{label}</span>
-                                      </button>
-                                    ))}
-                                  </div>
-                                </section>
-                              </div>
-
-                              {/* Linked Server */}
-                              <div className="lg:col-span-2">
-                                <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] space-y-3.5">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <h2 className="text-xs font-bold text-slate-900 dark:text-slate-100 inline-flex items-center gap-1.5">
-                                      <Server className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                                      <span>Сервер сборки</span>
-                                    </h2>
-                                    {selected.server && isAllowedServerHost(selected.server.host) &&
-                                      (() => {
-                                        const sKey = serverKey(
-                                          selected.server.host,
-                                          selected.server.port
-                                        )
-                                        const st = serverStatuses[sKey]
-                                        if (!st) {
-                                          return (
-                                            <span className="text-xs text-slate-400">Проверка…</span>
-                                          )
-                                        }
-                                        return st.online ? (
-                                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 font-mono-tabular">
-                                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                                            {st.playersOnline ?? '?'}/{st.playersMax ?? '?'}
-                                            {st.latencyMs !== null ? ` · ${st.latencyMs} мс` : ''}
-                                          </span>
-                                        ) : (
-                                          <span className="text-xs text-rose-500">Офлайн</span>
-                                        )
-                                      })()}
-                                  </div>
-
-                                  {selected.server && isAllowedServerHost(selected.server.host) ? (
-                                    (() => {
-                                      const srv = selected.server
-                                      const addr = formatServerAddress(srv.host, srv.port)
-                                      const sKey = serverKey(srv.host, srv.port)
-                                      const isPinging = Boolean(pingingServers[sKey])
-
-                                      return (
-                                        <div className="space-y-3">
-                                          <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                                            {srv.name}
-                                          </div>
-                                          <div className="flex items-center justify-between gap-2 py-2 px-3 rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800">
-                                            <span className="font-mono-tabular text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
-                                              {addr}
-                                            </span>
-                                            <div className="flex items-center gap-1 shrink-0">
-                                              <button
-                                                type="button"
-                                                onClick={() => handleCopyAddress(addr)}
-                                                title="Скопировать адрес"
-                                                className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
-                                              >
-                                                {copiedAddr === addr ? (
-                                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
-                                                ) : (
-                                                  <Copy className="w-3.5 h-3.5" />
-                                                )}
-                                              </button>
-                                              <button
-                                                type="button"
-                                                disabled={isPinging}
-                                                onClick={() => void pingOneServer(srv.host, srv.port)}
-                                                title="Обновить пинг"
-                                                className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
-                                              >
-                                                <RefreshCw
-                                                  className={`w-3.5 h-3.5 ${isPinging ? 'animate-spin' : ''}`}
-                                                />
-                                              </button>
-                                            </div>
-                                          </div>
-
-                                          {settings && (
-                                            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
-                                              <input
-                                                type="checkbox"
-                                                checked={settings.autoJoinServer}
-                                                onChange={(e) =>
-                                                  void updateSettings({
-                                                    autoJoinServer: e.target.checked
-                                                  })
-                                                }
-                                                className="accent-emerald-600 dark:accent-emerald-500"
-                                              />
-                                              <span>Автоподключение при запуске игры</span>
-                                            </label>
-                                          )}
-                                        </div>
-                                      )
-                                    })()
-                                  ) : (
-                                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                                      Для этой сборки официальный сервер не указан — она рассчитана
-                                      на одиночную игру или локальную сеть.
-                                    </p>
-                                  )}
-                                </section>
-                              </div>
-                            </div>
-
-                            {/* Latest Pack News */}
-                            <section className="space-y-3 pt-1">
-                              <div className="flex items-baseline justify-between">
-                                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                                  Последние новости сборки
-                                </h2>
-                                {packNews.length > 2 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setPackTab('news')}
-                                    className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
-                                  >
-                                    Все записи ({packNews.length})
-                                  </button>
-                                )}
-                              </div>
-
-                              {packNews.length === 0 ? (
-                                <div className="text-xs text-slate-500 dark:text-slate-400">
-                                  Для этой сборки пока нет опубликованных новостей.
-                                </div>
-                              ) : (
-                                <div className="divide-y divide-slate-200 dark:divide-slate-800 border-t border-b border-slate-200 dark:border-slate-800">
-                                  {packNews.slice(0, 2).map((item) => {
-                                    const isLong = item.body.length > 220 || item.body.split('\n').length > 6
-                                    return (
-                                      <article key={item.id} className="py-3.5 space-y-1.5">
-                                        <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                                            {item.title}
-                                          </h3>
-                                          <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                                            {formatDateRu(item.date)}
-                                            {item.packVersion ? ` · ${item.packVersion}` : ''}
-                                          </span>
-                                        </div>
-                                        <MarkdownContent content={item.body} compact />
-                                        {isLong && (
-                                          <button
-                                            type="button"
-                                            onClick={() => setPackTab('news')}
-                                            className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline pt-0.5"
-                                          >
-                                            Читать полностью →
-                                          </button>
-                                        )}
-                                      </article>
-                                    )
-                                  })}
-                                </div>
-                              )}
-                            </section>
+                            <Brief p={selected} news={packNews} canJoin={canJoin} server={serverStatuses[linkedKey]}
+                              pinging={!!pingingServers[linkedKey]} refresh={()=>{if(selected.server)void pingOneServer(selected.server.host,selected.server.port)}}
+                              copy={addr=>{handleCopyAddress(addr)}} folder={sub=>handleOpenFolder(selected.key,sub)}
+                              goNews={id=>{setArticle(id);setPackTab('news')}} settings={()=>setPackTab('settings')}
+                              ram={effectiveMemoryMb} java={selectedPreflight?.isAutoJava ? (selectedPreflight.requiredJavaMajor+' · авто') : String(selectedPreflight?.activeJavaMajor??'Вручную')}
+                              ready={!!selectedPreflight?.allReady}/>
                           </div>
                         )}
 
                         {/* TAB: NEWS */}
-                        {packTab === 'news' && (
+                        {packTab === 'news' && (() => {
+                          const unreadCount = packNews.filter((n) => !readNewsIds.includes(n.id)).length
+                          const visibleNews = packNews
+                            .filter((item) => !article || !packNews.some((n) => n.id === article) || item.id === article)
+                            .filter((item) => !newsOnlyUnread || article || !readNewsIds.includes(item.id))
+                          return (
                           <div className="space-y-4">
-                            <div className="flex items-center justify-between gap-2">
-                              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                                Журнал обновлений — {selected.name}
-                              </h2>
-                              <button
-                                type="button"
-                                disabled={loadingNews}
-                                onClick={() => void reloadNews()}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                              >
-                                <RefreshCw
-                                  className={`w-3.5 h-3.5 ${loadingNews ? 'animate-spin' : ''}`}
-                                />
-                                <span>Обновить</span>
-                              </button>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                                  Журнал обновлений — {selected.name}
+                                </h2>
+                                {unreadCount > 0 && (
+                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                                    {unreadCount} новых
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                {packNews.length > 0 && !article && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setNewsOnlyUnread((v) => !v)}
+                                    aria-pressed={newsOnlyUnread}
+                                    className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                                      newsOnlyUnread
+                                        ? 'border-emerald-500/50 bg-emerald-500/12 text-emerald-800 dark:text-emerald-300'
+                                        : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                    }`}
+                                  >
+                                    Только новые
+                                  </button>
+                                )}
+                                {unreadCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => markNewsRead(packNews.map((n) => n.id))}
+                                    className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                  >
+                                    Прочитано всё
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={loadingNews}
+                                  onClick={() => void reloadNews()}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                >
+                                  <RefreshCw
+                                    className={`w-3.5 h-3.5 ${loadingNews ? 'animate-spin' : ''}`}
+                                  />
+                                  <span>Обновить</span>
+                                </button>
+                              </div>
                             </div>
 
-                            {packNews.length === 0 ? (
+                            {article && <button className="link" onClick={() => setArticle(undefined)}>← Все новости</button>}
+                            {visibleNews.length === 0 ? (
                               <div className="py-10 text-center text-xs text-slate-500">
-                                Новостей пока нет.
+                                {newsOnlyUnread ? 'Все новости уже прочитаны.' : 'Новостей пока нет.'}
                               </div>
                             ) : (
                               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-[#0e1521]">
-                                {packNews.map((item) => (
-                                  <article key={item.id} className="p-5 space-y-2">
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                                        {item.title}
-                                      </h3>
-                                      <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
-                                        {formatDateRu(item.date)}
-                                        {item.packVersion ? ` · ${item.packVersion}` : ''}
-                                      </span>
-                                    </div>
-                                    <MarkdownContent content={item.body} />
-                                  </article>
-                                ))}
+                                {visibleNews.map((item) => {
+                                  const isRead = readNewsIds.includes(item.id)
+                                  return (
+                                    <article
+                                      key={item.id}
+                                      onClick={() => {
+                                        if (!isRead) markNewsRead([item.id])
+                                      }}
+                                      className="p-5 space-y-2"
+                                    >
+                                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 inline-flex items-center gap-2">
+                                          {!isRead && (
+                                            <span
+                                              className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                                              aria-label="Непрочитанная новость"
+                                            />
+                                          )}
+                                          <span>{item.title}</span>
+                                        </h3>
+                                        <span className="text-xs font-mono-tabular text-slate-500 dark:text-slate-400">
+                                          {formatDateRu(item.date)}
+                                          {item.packVersion ? ` · ${item.packVersion}` : ''}
+                                        </span>
+                                      </div>
+                                      <MarkdownContent content={item.body} />
+                                    </article>
+                                  )
+                                })}
                               </div>
                             )}
                           </div>
-                        )}
+                          )
+                        })()}
 
                         {/* TAB: PACK SETTINGS */}
                         {packTab === 'settings' && settings && (
@@ -2304,7 +2339,8 @@ export function App() {
 
                         {/* TAB: FILES, MODS, SHADERS & INTEGRITY */}
                         {packTab === 'files' && (
-                          <PackContentManager
+                          <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-400">Открываем раздел…</div>}>
+<PackContentManager
                             pack={selected}
                             isBusy={selectedIsBusy}
                             isRepairing={repairingPackKey === selected.key}
@@ -2314,6 +2350,7 @@ export function App() {
                             onOpenFolder={(sub) => handleOpenFolder(selected.key, sub)}
                             onToast={pushToast}
                           />
+</Suspense>
                         )}
                       </motion.div>
                     </AnimatePresence>
@@ -2321,7 +2358,7 @@ export function App() {
                 </div>
 
                 {/* Sticky Bottom Launch Bar */}
-                <footer className="px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0b111c]/95 flex flex-wrap items-center justify-between gap-4 shrink-0">
+                <footer className="launch-bar px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0b111c]/95 flex flex-wrap items-center justify-between gap-4 shrink-0">
                   <div className="min-w-0 flex items-center gap-2.5 text-xs">
                     <span className={`font-semibold ${statusToneClass(selected.status)}`}>
                       {STATUS_LABELS[selected.status].label}
@@ -2414,9 +2451,10 @@ export function App() {
                       </Tooltip>
                     )}
 
-                    <button
+                    {packTab!=='overview'&&<button
                       type="button"
                       disabled={
+                        checkingAccount || starting!==null || repairingPackKey===selected.key ||
                         selected.status === 'checking' ||
                         selected.status === 'downloading' ||
                         selected.status === 'launching'
@@ -2442,8 +2480,8 @@ export function App() {
                       ) : (
                         <Play className="w-4 h-4 fill-current" />
                       )}
-                      <span>{primaryLabel(selected)}</span>
-                    </button>
+                      <span>{launchLabel(selected)}</span>
+                    </button>}
                   </div>
                 </footer>
               </>
@@ -2457,21 +2495,32 @@ export function App() {
             packs={packs}
             progressByPack={progressByPack}
             completedTasks={completedTasks}
+            queued={queued}
+            removeQueued={id => queue.cancel(id)}
+            paused={paused}
+            limitKib={limitKib}
+            changeLimit={setLimitKib}
+            onPause={async (packKey, value) => {
+              const res = await window.abi.transfer?.({packKey, paused:value})
+              if (res?.ok && res.value) setPaused(prev => ({...prev,[packKey]:value}))
+              else pushToast('Загрузка уже завершена или приостановка недоступна', 'info')
+            }}
+            onRetry={retryJob}
             onCancelOp={(packKey) => void window.abi.cancelOperation(packKey)}
             onTriggerUpdate={(packKey) => {
               const target = packs.find((p) => p.key === packKey)
               if (!target) return
               if (target.conflicts.length > 0) {
                 setDownloadsOpen(false)
-                setConflictModal({ packKey, mode: target.installedVersion ? 'play' : 'install' })
+                setConflictModal({ packKey, mode: 'install' })
               } else {
                 void handleInstallPack(packKey)
               }
             }}
             onSelectPack={(packKey) => {
-              setSelectedPackKey(packKey)
-              setMainView('pack')
+              showPack(packKey)
             }}
+            onClearHistory={() => setCompletedTasks([])}
           />
 
           <ConsoleDrawer
@@ -2490,10 +2539,29 @@ export function App() {
             }
             onOpenFolder={(packKey, sub) => handleOpenFolder(packKey, sub)}
             onCopyNotice={() => pushToast('Логи скопированы в буфер обмена', 'info')}
+            onExportDiagnostics={() => {
+              void window.abi.exportDiagnostics().then((res) => {
+                if (res.ok && res.value) {
+                  pushToast('Диагностический отчёт сохранён', 'ok')
+                } else if (!res.ok && res.error.code !== 'cancelled') {
+                  pushToast(res.error.message, 'warn')
+                }
+              })
+            }}
+            onExportCrashBundle={(packKey) => {
+              void window.abi.exportCrashBundle?.(packKey).then((res) => {
+                if (res?.ok && res.value) {
+                  pushToast('Архив сохранён. Перед отправкой проверьте логи на личные данные.', 'ok')
+                } else if (res && !res.ok && res.error.code !== 'cancelled') {
+                  pushToast(res.error.message, 'warn')
+                }
+              })
+            }}
           />
         </div>
 
         {/* Shared Modals */}
+        {preview && <UpdatePreviewDialog key={preview.id} plan={preview} />}
         {addRepoOpen && (
           <AddRepoModal onClose={() => setAddRepoOpen(false)} onAdd={handleAddRepo} />
         )}
@@ -2510,7 +2578,7 @@ export function App() {
               const { packKey, mode } = conflictModal
               setConflictModal(null)
               if (mode === 'play') {
-                void handlePlayPack(packKey, { resolutions })
+                void handlePrimaryAction(conflictPack, { resolutions, joinServer: conflictModal.joinServer })
               } else {
                 void handleInstallPack(packKey, resolutions)
               }
@@ -2520,8 +2588,22 @@ export function App() {
 
         <CrashReportModal
           report={activeCrashModal}
+          onResolve={(key,target)=>{
+            setActiveCrashModal(null)
+            showPack(key)
+            if(target==='console')setConsoleOpen(true)
+            else setPackTab(target)
+          }}
           onClose={() => setActiveCrashModal(null)}
           onOpenFolder={(packKey, sub) => handleOpenFolder(packKey, sub)}
+          onExportBundle={async (packKey) => {
+            const res = await window.abi.exportCrashBundle?.(packKey)
+            if (res?.ok && res.value) {
+              pushToast('Архив сохранён. Перед отправкой проверьте логи на личные данные.', 'ok')
+            } else if (res && !res.ok && res.error.code !== 'cancelled') {
+              pushToast(res.error.message, 'warn')
+            }
+          }}
           onCopyNotice={() => pushToast('Краш-репорт скопирован в буфер обмена', 'ok')}
         />
 
@@ -2533,15 +2615,10 @@ export function App() {
           maxAccounts={authState.maxAccounts}
           endpointStatus={authEndpoint}
           siteUrl={authConfig.siteUrl}
-          onClose={() => setAuthModalState((prev) => ({ ...prev, open: false }))}
-          onSuccess={(nextState) => {
-            setAuthState(nextState)
-            void refreshAuthEndpointStatus()
-            const active = nextState.accounts.find((a) => a.uuid === nextState.activeUuid)
-            if (active) {
-              pushToast(`Добро пожаловать, ${active.username}!`, 'ok')
-            }
-          }}
+          launchPackName={authModalState.play && packs.find(p => p.key === authModalState.play?.packKey)?.name}
+          joinServer={authModalState.play?.options.joinServer}
+          onClose={closeAuthPrompt}
+          onSuccess={handleLoginSuccess}
           onOpenSitePage={(pagePath) => {
             void window.abi.authOpenSitePage(pagePath)
           }}

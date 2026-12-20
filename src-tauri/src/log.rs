@@ -39,7 +39,7 @@ impl AppLogger {
         redactions.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let token_re = Regex::new(
-            r#"(?i)(access[_-]?token|client[_-]?token|authorization|token|session)(["'=:\s]+)([^\s"',]+)"#,
+            r#"(?i)(access[_-]?token|client[_-]?token|authorization|token|session)(["'=:\s]+(?:bearer\s+|basic\s+)?)([^\s"',]+)"#,
         )
         .expect("valid token regex");
 

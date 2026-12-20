@@ -92,10 +92,14 @@ pub fn validate_nickname(raw: &str) -> AppResult<String> {
     Ok(name.to_string())
 }
 
+pub fn game_root(profile: &Path) -> PathBuf {
+    profile.join("gamedata")
+}
+
 pub fn default_settings(user_data_dir: &Path) -> Settings {
     Settings {
-        theme: ThemeSetting::System,
-        install_dir: user_data_dir.join("gamedata").to_string_lossy().into_owned(),
+        theme: ThemeSetting::Dark,
+        install_dir: game_root(user_data_dir).to_string_lossy().into_owned(),
         catalog_url: DEFAULT_CATALOG_URL.to_string(),
         custom_repos: default_custom_repos(),
         default_memory_mb: Some(compute_default_memory_mb(total_system_memory_mb())),
@@ -110,7 +114,7 @@ pub fn default_settings(user_data_dir: &Path) -> Settings {
         auto_join_server: false,
         extra_jvm_args: String::new(),
         auto_check_launcher_updates: true,
-        resizable_window: cfg!(target_os = "linux"),
+        resizable_window: true,
         jvm_preset: None,
         discord_rpc_enabled: true,
         preferred_route: None,
@@ -163,12 +167,13 @@ fn validate_jvm_args(s: &str) -> AppResult<()> {
 }
 
 async fn check_writable(dir: &Path) -> bool {
-    if ensure_dir(dir).await.is_err() {
+    if !crate::library::safe_path(dir) || ensure_dir(dir).await.is_err() || !dir.canonicalize().is_ok_and(|p| crate::library::safe_path(&p)) {
         return false;
     }
     let probe = dir.join(format!(".abi-write-test-{}", std::process::id()));
-    match tokio::fs::write(&probe, b"ok").await {
-        Ok(()) => {
+    match tokio::fs::File::create_new(&probe).await {
+        Ok(file) => {
+            drop(file);
             let _ = tokio::fs::remove_file(&probe).await;
             true
         }
@@ -238,11 +243,12 @@ impl SettingsStore {
             }
         }
         let defaults = default_settings(&self.user_data_dir);
-        let raw_opt: Option<Settings> = read_json_file(&self.file_path).await.ok().flatten();
+        let raw_opt: Option<Settings> = read_json_file(&self.file_path).await?;
         let needs_write = raw_opt.is_none();
-        let normalized = clamp_settings_limits(raw_opt.unwrap_or_else(|| defaults.clone()));
+        let mut normalized = clamp_settings_limits(raw_opt.unwrap_or_else(|| defaults.clone()));
+        normalized.auto_join_server = false;
         if needs_write {
-            let _ = write_json_atomic(&self.file_path, &normalized).await;
+            write_json_atomic(&self.file_path, &normalized).await?;
         }
         let mut g = self.cached.lock().await;
         *g = Some(normalized.clone());
@@ -534,6 +540,10 @@ impl ProfileStore {
 #[serde(rename_all = "camelCase")]
 pub struct PackPlaytimeRecord {
     #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub recent: Vec<(i64,u64)>,
+    #[serde(default)]
     pub playtime_seconds: u64,
     #[serde(default)]
     pub last_played_at: Option<String>,
@@ -580,6 +590,12 @@ impl PlaytimeStore {
         let mut map = self.get_all().await;
         let entry = map.entry(pack_key.to_string()).or_default();
         entry.playtime_seconds = entry.playtime_seconds.saturating_add(duration_seconds);
+        entry.sessions=entry.sessions.saturating_add(1);
+        if let Ok(start)=chrono::DateTime::parse_from_rfc3339(&played_at_iso) {
+            entry.recent.push((start.timestamp(),duration_seconds));
+        }
+        let cutoff=Utc::now().timestamp()-30*86400;
+        entry.recent.retain(|(start,duration)|start.saturating_add(*duration as i64)>=cutoff);
         entry.last_played_at = Some(played_at_iso);
         let updated = entry.clone();
         write_json_atomic(&self.file_path, &map).await?;

@@ -3,10 +3,10 @@ use crate::fsutil::{abs_lexical, ensure_dir};
 use crate::launcher_service::LauncherService;
 use crate::launcher_updater::{LauncherUpdater, LAUNCHER_RELEASES_PAGE_URL};
 use crate::types::{
-    ActiveRouteInfo, AppInfo, CatalogResult, ConflictChoice, CrashFileReportView, CrashReportView,
-    JavaInfoView, LauncherUpdateState, LogEntry, NewsResult, PackAddonCategory, PackContentView,
-    PackSubfolder, PackView, PlayOptions, ProfilesState, RepairPackResult, ServerStatus, Settings,
-    SettingsPatch, SiteAnnouncement,
+    ActiveRouteInfo, AppInfo, BackupRestoreResult, CatalogResult, ConflictChoice,
+    CrashFileReportView, CrashReportView, JavaInfoView, LauncherUpdateState, LogEntry, NewsResult,
+    PackAddonCategory, PackContentView, PackSubfolder, PackView, PlayOptions, ProfilesState,
+    RepairPackResult, ServerStatus, Settings, SettingsPatch, SiteAnnouncement,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ pub async fn settings_get(window: WebviewWindow, state: State<'_, AppContext>) -
 
 pub fn apply_window_resizable(window: &WebviewWindow, resizable: bool) {
     if resizable {
-        let _ = window.set_min_size(Some(tauri::LogicalSize::new(980.0_f64, 660.0_f64)));
+        let _ = window.set_min_size(Some(tauri::LogicalSize::new(800.0_f64, 560.0_f64)));
         let _ = window.set_max_size(None::<tauri::LogicalSize<f64>>);
         let _ = window.set_resizable(true);
         let _ = window.set_maximizable(true);
@@ -263,6 +263,52 @@ pub async fn profiles_select(
 }
 
 #[tauri::command]
+pub async fn library_status(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    open_folder: bool,
+) -> Result<ResultDto<String>, ()> {
+    let result: AppResult<String> = async {
+        assert_main_window(&window)?;
+        if open_folder {
+            let (root, _) = crate::library::configured_root(state.service.user_data_dir())?;
+            let folder = root.ancestors().find(|p| p.is_dir())
+                .unwrap_or_else(|| state.service.user_data_dir());
+            let path = folder.to_string_lossy().into_owned();
+            app.opener().open_path(path.clone(), None::<&str>).map_err(|_| {
+                LauncherError::new(ErrorCode::Filesystem, "Не удалось открыть папку", &path)
+            })?;
+            return Ok(path);
+        }
+        Ok(state.service.library_root(false).await?.to_string_lossy().into_owned())
+    }.await;
+    Ok(ResultDto::from_result(result))
+}
+
+#[tauri::command]
+pub async fn library_free_space(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<Option<u64>>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    let root = match state.service.library_root(false).await {
+        Ok(p) => p,
+        Err(_) => return Ok(ResultDto::from_result(Ok(None))),
+    };
+    let mut probe = root;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if p != probe => probe = p.to_path_buf(),
+            _ => return Ok(ResultDto::from_result(Ok(None))),
+        }
+    }
+    Ok(ResultDto::from_result(Ok(crate::fsutil::free_disk_bytes(&probe))))
+}
+
+#[tauri::command]
 pub async fn catalog_load(
     window: WebviewWindow,
     state: State<'_, AppContext>,
@@ -318,6 +364,16 @@ pub async fn pack_check(
 }
 
 #[tauri::command]
+pub fn pack_confirm_update(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    id: u32,
+    approved: bool,
+) -> ResultDto<bool> {
+    ResultDto::from_result(assert_main_window(&window).map(|_| state.service.preview.respond(id, approved)))
+}
+
+#[tauri::command]
 pub async fn pack_install(
     window: WebviewWindow,
     state: State<'_, AppContext>,
@@ -351,6 +407,23 @@ pub async fn pack_play(
             .play_pack(&pack_key, options.unwrap_or_default())
             .await,
     ))
+}
+
+#[tauri::command]
+pub fn pack_transfer(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: Option<String>,
+    paused: Option<bool>,
+    limit_kib: Option<u32>,
+) -> ResultDto<bool> {
+    ResultDto::from_result(assert_main_window(&window).map(|_| {
+        if let Some(limit)=limit_kib { crate::transfer::set_speed(limit); }
+        if let (Some(key),Some(value))=(pack_key,paused) {
+            return state.service.pause_download(&key,value);
+        }
+        limit_kib.is_some()
+    }))
 }
 
 #[tauri::command]
@@ -391,7 +464,11 @@ pub async fn pack_open_folder(
             PackSubfolder::Logs => inst.join("logs"),
             PackSubfolder::Backups => inst.join(".abilauncher").join("backups"),
         };
-        ensure_dir(&target).await?;
+        if !target.is_dir() {
+            let _lease = state.service.lock_library(&pack_key, false).await?;
+            crate::fsutil::assert_real_inside(&state.service.library_root(false).await?, &target.join("entry")).await?;
+            ensure_dir(&target).await?;
+        }
         let target_str = target.to_string_lossy().into_owned();
         app.opener()
             .open_path(target_str.clone(), None::<&str>)
@@ -520,6 +597,15 @@ pub async fn pack_delete_addon(
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
+    let (tx, rx) = oneshot::channel();
+    window.dialog()
+        .message(format!("Удалить «{file_name}» из общей папки игр? Дополнение исчезнет и в основном AbiLauncher. Если это папка, будет удалено всё её содержимое."))
+        .title("Удаление дополнения")
+        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("Удалить".into(), "Отмена".into()))
+        .show(move |confirmed| { let _ = tx.send(confirmed); });
+    if !rx.await.unwrap_or(false) {
+        return Ok(ResultDto::from_result(Err(LauncherError::cancelled())));
+    }
     Ok(ResultDto::from_result(
         state
             .service
@@ -570,6 +656,109 @@ pub async fn pack_import_addon(
         .await
         .map(Some);
     Ok(ResultDto::from_result(res))
+}
+
+#[tauri::command]
+pub async fn pack_import_addon_paths(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: String,
+    category: PackAddonCategory,
+    paths: Vec<String>,
+) -> Result<ResultDto<PackContentView>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    if path_bufs.is_empty() {
+        return Ok(ResultDto::from_result(Err(LauncherError::new(
+            ErrorCode::Filesystem,
+            "Не выбраны файлы",
+            "Перетащите один или несколько файлов .jar или .zip.",
+        ))));
+    }
+    Ok(ResultDto::from_result(
+        state
+            .service
+            .import_pack_addons(&pack_key, category, path_bufs)
+            .await,
+    ))
+}
+
+#[tauri::command]
+pub async fn pack_restore_backup(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: String,
+    backup_name: String,
+) -> Result<ResultDto<BackupRestoreResult>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    let (tx, rx) = oneshot::channel();
+    window
+        .dialog()
+        .message(format!(
+            "Восстановить файлы из резервной копии «{backup_name}»?\n\nТекущие версии заменяемых файлов будут автоматически сохранены в новую страховочную копию (pre-restore-*), чтобы изменение можно было откатить."
+        ))
+        .title("Восстановление резервной копии")
+        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+            "Восстановить".into(),
+            "Отмена".into(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    if !rx.await.unwrap_or(false) {
+        return Ok(ResultDto::from_result(Err(LauncherError::cancelled())));
+    }
+    Ok(ResultDto::from_result(
+        state
+            .service
+            .restore_pack_backup(&pack_key, &backup_name)
+            .await,
+    ))
+}
+
+#[tauri::command]
+pub async fn pack_delete_backup(
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: String,
+    backup_name: String,
+) -> Result<ResultDto<PackContentView>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    let (tx, rx) = oneshot::channel();
+    window
+        .dialog()
+        .message(format!(
+            "Удалить резервную копию «{backup_name}» без возможности восстановления?"
+        ))
+        .title("Удаление резервной копии")
+        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+            "Удалить".into(),
+            "Отмена".into(),
+        ))
+        .show(move |confirmed| {
+            let _ = tx.send(confirmed);
+        });
+    if !rx.await.unwrap_or(false) {
+        return Ok(ResultDto::from_result(Err(LauncherError::cancelled())));
+    }
+    Ok(ResultDto::from_result(
+        state
+            .service
+            .delete_pack_backup(&pack_key, &backup_name)
+            .await,
+    ))
+}
+
+#[tauri::command]
+pub async fn play_stats(window: WebviewWindow, state: State<'_, AppContext>) -> Result<ResultDto<[u64;3]>, ()> {
+    if let Err(e) = assert_main_window(&window) { return Ok(ResultDto::from_result(Err(e))); }
+    Ok(ResultDto::from_result(Ok(state.service.play_stats().await)))
 }
 
 #[tauri::command]
@@ -658,6 +847,38 @@ pub async fn diagnostics_export(
             return Ok(None);
         };
         tokio::fs::write(&dest, json.as_bytes()).await?;
+        Ok(Some(dest.to_string_lossy().into_owned()))
+    }
+    .await;
+    Ok(ResultDto::from_result(res))
+}
+
+#[tauri::command]
+pub async fn pack_export_crash_bundle(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+    pack_key: String,
+) -> Result<ResultDto<Option<String>>, ()> {
+    if let Err(e) = assert_main_window(&window) {
+        return Ok(ResultDto::from_result(Err(e)));
+    }
+    let res: AppResult<Option<String>> = async {
+        let (suggested_name, bytes) = state.service.export_crash_bundle_zip(&pack_key).await?;
+        let (tx, rx) = oneshot::channel();
+        app.dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Сохранить архив логов краша (.zip)")
+            .set_file_name(&suggested_name)
+            .add_filter("ZIP-архив", &["zip"])
+            .save_file(move |p| {
+                let _ = tx.send(p.and_then(|f| f.into_path().ok()));
+            });
+        let Some(dest) = rx.await.ok().flatten() else {
+            return Ok(None);
+        };
+        tokio::fs::write(&dest, &bytes).await?;
         Ok(Some(dest.to_string_lossy().into_owned()))
     }
     .await;

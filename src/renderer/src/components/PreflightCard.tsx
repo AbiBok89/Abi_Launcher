@@ -1,5 +1,5 @@
-import { AlertTriangle, CheckCircle2, Cpu, MemoryStick, User, Wrench } from 'lucide-react'
-import { formatMemoryGb } from '../utils/format'
+import { AlertTriangle, CheckCircle2, Cpu, HardDrive, MemoryStick, User, Wrench } from 'lucide-react'
+import { formatBytes, formatMemoryGb } from '../utils/format'
 import { MemoryAllocationBar } from './MemoryAllocationBar'
 import { Tooltip } from './Tooltip'
 
@@ -15,6 +15,8 @@ export interface PackPreflightStatus {
   systemMemoryMb: number
   memoryOk: boolean
   profileOk: boolean
+  freeDiskBytes?: number | null
+  diskOk?: boolean
   allReady: boolean
 }
 
@@ -59,6 +61,12 @@ export function PreflightCard({
           <span>ОЗУ {formatMemoryGb(preflight.activeMemoryMb)}</span>
           <span aria-hidden="true">·</span>
           <span className="font-sans">Профиль {activeProfileName}</span>
+          {typeof preflight.freeDiskBytes === 'number' && preflight.freeDiskBytes > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>Диск {formatBytes(preflight.freeDiskBytes)}</span>
+            </>
+          )}
         </div>
       </section>
     )
@@ -235,6 +243,22 @@ export function PreflightCard({
             >
               Выбрать профиль
             </button>
+          </div>
+        )}
+
+        {/* Disk space check */}
+        {preflight.diskOk === false && typeof preflight.freeDiskBytes === 'number' && (
+          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <HardDrive className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="text-slate-700 dark:text-slate-300">
+                <strong className="font-semibold text-slate-900 dark:text-white">Диск: </strong>
+                Свободно {formatBytes(preflight.freeDiskBytes)} — для обновлений и миров рекомендуется не менее 5 ГБ.
+              </span>
+            </div>
+            <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
+              Мало места
+            </span>
           </div>
         )}
       </div>

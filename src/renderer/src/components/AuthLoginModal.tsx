@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ExternalLink, Info, Loader2, LogIn, ShieldAlert, UserPlus, X } from 'lucide-react'
+import { Eye, EyeOff, ExternalLink, Info, Loader2, LogIn, ShieldAlert, UserPlus, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { AuthEndpointStatus, AuthState } from '@shared/types'
 
@@ -7,6 +7,8 @@ interface AuthLoginModalProps {
   open: boolean
   mode: 'login' | 'add' | 'relogin'
   initialLogin?: string
+  launchPackName?: string
+  joinServer?: boolean
   accountsCount: number
   maxAccounts: number
   endpointStatus: AuthEndpointStatus | null
@@ -20,6 +22,8 @@ export function AuthLoginModal({
   open,
   mode,
   initialLogin,
+  launchPackName,
+  joinServer,
   accountsCount,
   maxAccounts,
   endpointStatus,
@@ -30,11 +34,13 @@ export function AuthLoginModal({
 }: AuthLoginModalProps) {
   const [login, setLogin] = useState('')
   const [password, setPassword] = useState('')
+  const [shown,setShown]=useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    setShown(false)
+    if (!open) { setPassword(''); return }
     setLogin(initialLogin?.trim() || '')
     setPassword('')
     setError(null)
@@ -53,7 +59,6 @@ export function AuthLoginModal({
       }
       setPassword('')
       onSuccess(res.value)
-      onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -66,7 +71,7 @@ export function AuthLoginModal({
       ? `Добавить аккаунт (${accountsCount}/${maxAccounts})`
       : mode === 'relogin'
         ? 'Повторный вход в аккаунт'
-        : 'Авторизация в AbiLauncher'
+        : 'Вход в AbiLauncher'
 
   const isCloudflareProxy = endpointStatus?.mode === 'cloudflare-proxy'
   const isIpFallback = Boolean(
@@ -89,7 +94,7 @@ export function AuthLoginModal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.15 }}
-            role="dialog"
+            role="dialog" aria-modal="true"
             aria-label={title}
             className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f1724] shadow-2xl overflow-hidden"
           >
@@ -119,6 +124,15 @@ export function AuthLoginModal({
             </div>
 
             <form onSubmit={(e) => void handleSubmit(e)} className="p-6 space-y-4">
+              {launchPackName && (
+                <p className="text-sm break-words">
+                  {joinServer === true
+                    ? `После входа вы подключитесь к серверу сборки «${launchPackName}».`
+                    : joinServer === false
+                      ? `После входа откроется главное меню сборки «${launchPackName}».`
+                      : `После входа запустится сборка «${launchPackName}».`}
+                </p>
+              )}
               {mode === 'relogin' && !error && (
                 <div className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">
                   <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
@@ -138,7 +152,7 @@ export function AuthLoginModal({
                   Никнейм или Email
                 </label>
                 <input
-                  autoFocus={!initialLogin}
+                  autoFocus={!initialLogin} autoComplete="username" aria-label="Ник или email"
                   required
                   value={login}
                   onChange={(e) => setLogin(e.target.value)}
@@ -151,15 +165,17 @@ export function AuthLoginModal({
                 <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
                   Пароль
                 </label>
-                <input
+                <div className="pass-entry"><input
                   autoFocus={Boolean(initialLogin)}
                   required
-                  type="password"
+                  type={shown?"text":"password"} autoComplete="current-password" aria-label="Пароль"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
                   className="w-full px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
                 />
+                  <button type="button" onClick={()=>setShown(v=>!v)} aria-label={shown?'Скрыть пароль':'Показать пароль'}>{shown?<EyeOff size={17}/>:<Eye size={17}/>}</button>
+                </div>
               </div>
 
               <button
@@ -168,7 +184,7 @@ export function AuthLoginModal({
                 className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold disabled:opacity-50 transition-colors"
               >
                 {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogIn className="w-4 h-4" />}
-                <span>{mode === 'add' ? 'Добавить и войти' : 'Войти'}</span>
+                <span>{launchPackName ? 'Войти и играть' : mode === 'add' ? 'Добавить и войти' : 'Войти'}</span>
               </button>
 
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">

@@ -3,11 +3,12 @@ import type { UserError } from '@shared/types'
 
 interface ErrorBannerProps {
   error: UserError
+  details?: string
   onRetry?: () => void
   retryLabel?: string
 }
 
-export function ErrorBanner({ error, onRetry, retryLabel = 'Повторить' }: ErrorBannerProps) {
+export function ErrorBanner({ error, details, onRetry, retryLabel = 'Повторить' }: ErrorBannerProps) {
   return (
     <div
       role="alert"
@@ -22,6 +23,16 @@ export function ErrorBanner({ error, onRetry, retryLabel = 'Повторить' 
           </div>
           {error.hint && (
             <div className="text-[11px] text-slate-500 dark:text-slate-400">{error.hint}</div>
+          )}
+          {details && (
+            <details className="pt-1 text-[11px] text-slate-600 dark:text-slate-400">
+              <summary className="cursor-pointer font-medium hover:text-slate-900 dark:hover:text-slate-200">
+                Технические подробности
+              </summary>
+              <pre className="mt-1 p-2 rounded-lg bg-slate-950/90 text-slate-200 font-mono-tabular whitespace-pre-wrap break-words max-h-36 overflow-y-auto select-text">
+                {details}
+              </pre>
+            </details>
           )}
         </div>
       </div>

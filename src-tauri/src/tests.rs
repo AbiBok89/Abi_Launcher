@@ -222,6 +222,19 @@ fn launcher_updater_semver_and_assets() {
             .unwrap();
     assert_eq!(standalone_p.name, "AbiLauncher.exe");
 
+    assert!(select_launcher_asset(&standalone_assets, "windows", "x86_64", InstallMode::Installer).is_none());
+    let mut mixed = standalone_assets;
+    mixed.push(GitHubReleaseAsset {
+        name: "AbiLauncher-0.6.0-x64-setup.exe".into(),
+        size: 3_000_000,
+        browser_download_url: "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.6.0/AbiLauncher-0.6.0-x64-setup.exe".into(),
+        digest: None,
+    });
+    for _ in 0..2 {
+        assert_eq!(select_launcher_asset(&mixed, "windows", "x86_64", InstallMode::Installer).unwrap().name, "AbiLauncher-0.6.0-x64-setup.exe");
+        assert_eq!(select_launcher_asset(&mixed, "windows", "x86_64", InstallMode::Portable).unwrap().name, "AbiLauncher.exe");
+        mixed.reverse();
+    }
     let linux_assets = vec![
         GitHubReleaseAsset {
             name: "AbiLauncher.exe".to_string(),
@@ -506,10 +519,29 @@ fn forge_launch_args_use_minecraft_version_in_ignore_list_and_full_id_in_game_ar
     #[cfg(windows)]
     assert!(!log_arg.contains('/'), "Log4j path on Windows must use native separators: {log_arg}");
     assert!(log_arg.ends_with("client-1.12.xml"));
+
+    let server = crate::types::ServerRef {
+        name: "Test".into(), host: "mc.example.test".into(), port: Some(25570),
+    };
+    let run = |version: &str, join, target: Option<&crate::types::ServerRef>| {
+        let mut rt = runtime.clone();
+        rt.resolved.minecraft_version = version.to_owned();
+        build_launch_arguments(&rt, Path::new("instance"), Path::new("natives"),
+            &profile, 4096, &resolution, None, target, join, "0.5.1", None)
+    };
+    for options in [run("1.20.1", false, Some(&server)), run("1.20.1", true, None),
+                    run("1.19.4", false, Some(&server))] {
+        assert!(!options.iter().any(|v| v.contains("mc.example.test") || v == "--server"
+            || v == "--port" || v == "--quickPlayMultiplayer"));
+    }
+    assert!(run("1.20.1", true, Some(&server))
+        .ends_with(&["--quickPlayMultiplayer".into(), "mc.example.test:25570".into()]));
+    assert!(run("1.19.4", true, Some(&server))
+        .ends_with(&["--server".into(), "mc.example.test".into(), "--port".into(), "25570".into()]));
 }
 
 #[tokio::test]
-async fn preserves_map_and_voice_settings_and_auto_syncs_servers_dat() {
+async fn preserves_map_voice_and_existing_servers_and_installs_missing_servers() {
     let dir = std::env::temp_dir().join(format!(
         "abi-launcher-test-map-voice-{}",
         std::process::id()
@@ -545,7 +577,7 @@ async fn preserves_map_and_voice_settings_and_auto_syncs_servers_dat() {
 
     // Даже если старый манифест пометил конфиги карты и voicechat как managed,
     // лаунчер должен сохранить пользовательские файлы без конфликтов,
-    // а servers.dat — автоматически поставить на обновление без конфликта.
+    // включая существующий список серверов. Отсутствующий список установится.
     let manifest = ManifestJson {
         schema_version: 1,
         pack_id: "test-pack".to_string(),
@@ -599,12 +631,18 @@ async fn preserves_map_and_voice_settings_and_auto_syncs_servers_dat() {
         "Настройки карты, voicechat и servers.dat не должны вызывать конфликтов: {:?}",
         plan.conflicts
     );
-    assert_eq!(plan.to_download.len(), 1);
-    assert_eq!(plan.to_download[0].path, "servers.dat");
+    assert!(plan.to_download.is_empty());
+    assert_eq!(tokio::fs::read(dir.join("servers.dat")).await.unwrap(), b"old-servers-data");
+    tokio::fs::remove_file(dir.join("servers.dat")).await.unwrap();
+    let missing = plan_pack_sync(&dir, &manifest, true, &cancel, |_| {}).await.unwrap();
+    assert_eq!(missing.to_download.len(), 1);
+    assert_eq!(missing.to_download[0].path, "servers.dat");
 
     let def = crate::storage::default_settings(&dir);
     assert!(!def.auto_join_server);
-    assert!(!def.resizable_window);
+    assert!(def.resizable_window);
+    assert!(def.auto_check_launcher_updates);
+    assert_eq!(std::path::Path::new(&def.install_dir), dir.join("gamedata"));
 
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
@@ -1348,4 +1386,30 @@ async fn site_announcement_and_preferred_route_work_with_mock_server() {
     assert_eq!(ann.title, "Техработы");
 
     srv.abort();
+}
+
+#[tokio::test]
+async fn upgrade_keeps_library_and_respects_rollback_preference() {
+    let root = std::env::temp_dir().join(format!("abi-upgrade-{}-{}",std::process::id(),chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+    let profile = root.join("AbiLauncher");
+    std::fs::create_dir_all(&profile).unwrap();
+    let source = profile.join("settings.json");
+    let games = root.join("Папка игры");
+    std::fs::create_dir(&games).unwrap();
+    let mut previous = crate::storage::default_settings(&profile);
+    previous.install_dir = games.to_string_lossy().into_owned();
+    previous.auto_join_server = true;
+    previous.auto_check_launcher_updates = false;
+    let body = serde_json::to_string(&previous).unwrap();
+    std::fs::write(&source,&body).unwrap();
+    let store = crate::storage::SettingsStore::new(profile.clone());
+    let settings = store.load().await.unwrap();
+    assert_eq!(std::path::Path::new(&settings.install_dir),games);
+    assert!(!settings.auto_join_server && !settings.auto_check_launcher_updates);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(),body);
+    assert!(crate::library::check_root(&profile,&games,true).is_ok());
+    std::fs::write(&source, "{").unwrap();
+    assert!(crate::storage::SettingsStore::new(profile).load().await.is_err());
+    assert_eq!(std::fs::read_to_string(&source).unwrap(),"{");
+    std::fs::remove_dir_all(&root).unwrap();
 }

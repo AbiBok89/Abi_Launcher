@@ -69,13 +69,13 @@ export const STATUS_LABELS: Record<
 }
 
 export const STAGE_LABELS: Record<Stage, string> = {
-  check: 'Проверка через GitHub',
-  verify: 'Проверка файлов сборки',
+  check: 'Получение информации о сборке',
+  verify: 'Проверка установленных файлов',
   download: 'Загрузка файлов',
   extract: 'Распаковка архивов',
   apply: 'Применение обновления',
   java: 'Подготовка Java',
-  minecraft: 'Установка Minecraft',
+  minecraft: 'Загрузка Minecraft',
   loader: 'Установка загрузчика модов',
   launch: 'Запуск игры'
 }

@@ -1,0 +1,427 @@
+use crate::error::ErrorCode;
+use crate::library::{acquire, check_root, configured_root};
+use std::{fs, path::PathBuf, process::Command};
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "abi-plus-{label}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn shared_drive_validation_never_recreates_missing_custom_locations() {
+    let tmp = Sandbox::new("storage");
+    let profile = tmp.0.join("AbiLauncher");
+    let stable = profile.clone();
+    let settings = stable.join("settings.json");
+    fs::create_dir(&stable).unwrap();
+    let games = tmp.0.join("Папка игры");
+    let fallback = stable.join("gamedata");
+    assert!(check_root(&profile, &fallback, false).is_ok());
+    for invalid in [
+        "{",
+        "{}",
+        r#"{"installDir":"../other"}"#,
+        r#"{"installDir":"C:/"}"#,
+        r#"{"installDir":"/"}"#,
+    ] {
+        fs::write(&settings, invalid).unwrap();
+        assert!(configured_root(&profile).is_err());
+        assert!(check_root(&profile, &fallback, true).is_err());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), invalid);
+    }
+    let body = serde_json::json!({"installDir":games}).to_string();
+    fs::write(&settings, &body).unwrap();
+    assert!(check_root(&profile, &games, false).is_err());
+    assert!(check_root(&profile, &games, true).is_err());
+    assert!(!games.exists() && !fallback.exists());
+    fs::create_dir(&games).unwrap();
+    assert_eq!(check_root(&profile, &games, false).unwrap(), games);
+    assert!(check_root(&profile, &fallback, false).is_err());
+    assert_eq!(fs::read_to_string(&settings).unwrap(), body);
+}
+
+#[test]
+fn child_lock_worker() {
+    let Some(path) = std::env::var_os("ABI_PLUS_TEST_LOCK_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(path);
+    assert!(root.starts_with(std::env::temp_dir()));
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("abi-plus-process-"));
+    if std::env::var_os("ABI_PLUS_TEST_ABRUPT").is_some() {
+        let _held = acquire(&root, "Demo", true).unwrap();
+        // Skip all destructors. The OS must release both file handles.
+        std::process::exit(23);
+    }
+    assert_eq!(
+        acquire(&root, "demo", false).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    assert_eq!(
+        acquire(&root, "Other", true).unwrap_err().code,
+        ErrorCode::Busy
+    );
+    let _independent = acquire(&root, "Other", false).unwrap();
+}
+
+#[test]
+fn two_processes_share_pack_and_runtime_locks_and_recover_after_exit() {
+    let tmp = Sandbox::new("process");
+    let run = |abrupt: bool| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "library_tests::child_lock_worker"])
+            .env("ABI_PLUS_TEST_LOCK_ROOT", &tmp.0)
+            .env_remove("ABI_PLUS_TEST_ABRUPT");
+        if abrupt {
+            cmd.env("ABI_PLUS_TEST_ABRUPT", "1");
+        }
+        cmd.output().unwrap()
+    };
+    let lease = acquire(&tmp.0, "Demo", true).unwrap();
+    let result = run(false);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    drop(lease);
+    assert_eq!(run(true).status.code(), Some(23));
+    let _recovered = acquire(&tmp.0, "Demo", true).unwrap();
+}
+
+#[test]
+fn cancelling_an_operation_releases_both_locks() {
+    let tmp = Sandbox::new("cancel");
+    let token = crate::error::CancelToken::new();
+    let action = || {
+        let _held = acquire(&tmp.0, "Test", true)?;
+        token.abort();
+        token.check()
+    };
+    assert_eq!(action().unwrap_err().code, ErrorCode::Cancelled);
+    let _next = acquire(&tmp.0, "Test", true).unwrap();
+    assert!(acquire(&tmp.0, "../escape", false).is_err());
+}
+
+#[test]
+fn user_files_are_initial_only_even_in_legacy_managed_manifests() {
+    use crate::types::{FileMode, ManifestFile, ManifestFileSource};
+    for path in [
+        "saves/World/level.dat",
+        "screenshots/a.png",
+        "servers.dat",
+        "servers.dat_old",
+        "shaderpacks/test.zip",
+        "resourcepacks/test.zip",
+        "options.txt",
+        "xaero/map.dat",
+    ] {
+        let file = ManifestFile {
+            path: path.into(),
+            size: 0,
+            sha256: "0".repeat(64),
+            mode: FileMode::Managed,
+            required: true,
+            source: ManifestFileSource::Url {
+                url: "https://example.test/item".into(),
+            },
+        };
+        assert_eq!(
+            crate::pack_updater::effective_file_mode(&file),
+            FileMode::Initial,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn update_preview_cancels_rejects_stale_files_and_reuses_verified_cache() {
+    use crate::error::CancelToken;
+    use crate::pack_updater::{
+        apply_pack_sync, plan_pack_sync, state_file_path, PackInstanceState,
+    };
+    use crate::types::{FileMode, Loader, ManifestFile, ManifestFileSource, ManifestJson};
+    use crate::update_preview::{Gate, Request};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let tmp = Sandbox::new("update");
+    let games = tmp.0.join("gamedata");
+    let instance = games.join("instances/demo");
+    let player = instance.join("options.txt");
+    let dest = instance.join("mods/item.jar");
+    let cached = instance.join(".abilauncher/staging/2/files/mods/item.jar");
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::write(&cached, b"verified").unwrap();
+    fs::write(&player, b"keep").unwrap();
+    let initial = PackInstanceState {
+        schema_version: 1,
+        pack_id: "demo".into(),
+        version: "1".into(),
+        updated_at: String::new(),
+        managed: Default::default(),
+    };
+    let body = serde_json::to_vec(&initial).unwrap();
+    fs::write(state_file_path(&instance), &body).unwrap();
+    let manifest = ManifestJson {
+        schema_version: 1,
+        pack_id: "demo".into(),
+        version: "2".into(),
+        created_at: None,
+        minecraft: "1.20.1".into(),
+        loader: Loader::Forge {
+            version: "47".into(),
+        },
+        java: None,
+        archives: vec![],
+        files: ["mods/item.jar", "options.txt"]
+            .map(|path| ManifestFile {
+                path: path.to_owned(),
+                size: 8,
+                sha256: format!("{:x}", Sha256::digest(b"verified")),
+                mode: FileMode::Managed,
+                required: true,
+                source: ManifestFileSource::Url {
+                    url: "https://example.invalid/item".into(),
+                },
+            })
+            .to_vec(),
+    };
+    let cancel = CancelToken::new();
+    for scenario in ["cancel", "changed", "apply"] {
+        let plan = plan_pack_sync(&instance, &manifest, true, &cancel, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(plan.to_download.len(), 1);
+        let gate = Arc::new(Gate::default());
+        let weak = Arc::downgrade(&gate);
+        let target = dest.clone();
+        gate.connect(move |event| {
+            if let Some(p) = event {
+                assert_eq!(p.added, ["mods/item.jar"]);
+                assert!(p.removed.is_empty() && p.replaced.is_empty());
+                assert_eq!(p.download, 0);
+                assert_eq!((p.from.as_str(), p.to.as_str()), ("1", "2"));
+                if scenario == "changed" {
+                    fs::write(&target, b"another program").unwrap();
+                }
+                let cb = weak.upgrade().unwrap();
+                assert!(!cb.respond(p.id + 1, true));
+                assert!(cb.respond(p.id, scenario != "cancel"));
+                assert!(!cb.respond(p.id, true));
+            }
+            true
+        });
+        let preview = Request {
+            gate: &gate,
+            name: "demo",
+            profile: &tmp.0,
+            root: &games,
+        };
+        let result = apply_pack_sync(
+            &crate::http::build_http_client(),
+            &crate::log::AppLogger::new(),
+            &instance,
+            &manifest,
+            plan,
+            &Default::default(),
+            Some(preview),
+            &cancel,
+            |_| {},
+        )
+        .await;
+        assert_eq!(fs::read(&player).unwrap(), b"keep");
+        match scenario {
+            "cancel" => {
+                assert!(result.unwrap_err().is_cancelled());
+                assert!(!dest.exists());
+            }
+            "changed" => {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Filesystem);
+                assert_eq!(fs::read(&dest).unwrap(), b"another program");
+                fs::remove_file(&dest).unwrap();
+            }
+            _ => {
+                assert_eq!(result.unwrap().version, "2");
+                assert_eq!(fs::read(&dest).unwrap(), b"verified");
+                assert!(!cached.exists());
+                continue;
+            }
+        }
+        assert_eq!(fs::read(state_file_path(&instance)).unwrap(), body);
+        assert_eq!(fs::read(&cached).unwrap(), b"verified");
+    }
+}
+
+#[tokio::test]
+async fn shared_addon_import_does_not_overwrite_or_toggle_into_existing_file() {
+    use crate::types::PackAddonCategory::Mod;
+    let tmp = Sandbox::new("addons");
+    let dir = tmp.0.join("gamedata/instances/pack/mods");
+    fs::create_dir_all(&dir).unwrap();
+    let src = tmp.0.join("example.jar");
+    let dst = dir.join("example.jar");
+    let disabled = dir.join("example.jar.disabled");
+    fs::write(&src, b"new").unwrap();
+    fs::write(&dst, b"old").unwrap();
+    fs::write(&disabled, b"disabled").unwrap();
+    let svc = crate::launcher_service::LauncherService::new(
+        tmp.0.clone(),
+        "test".into(),
+        crate::log::AppLogger::new(),
+    );
+    assert_eq!(
+        svc.import_pack_addons("pack", Mod, vec![src])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        svc.toggle_pack_addon("pack", Mod, "example.jar")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    let _lock = acquire(&tmp.0.join("gamedata"), "pack", false).unwrap();
+    assert_eq!(
+        svc.delete_pack_addon("pack", Mod, "example.jar")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Busy
+    );
+    assert_eq!(fs::read(&dst).unwrap(), b"old");
+    assert_eq!(fs::read(&disabled).unwrap(), b"disabled");
+}
+
+#[tokio::test]
+async fn missing_staged_source_never_deletes_the_installed_file() {
+    let tmp = Sandbox::new("rename");
+    let target = tmp.0.join("installed.jar");
+    fs::write(&target, b"original").unwrap();
+    assert!(
+        crate::fsutil::rename_with_retry(&tmp.0.join("missing.jar"), &target)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn backup_size_restore_creates_safety_copy_and_rejects_traversal() {
+    let tmp = Sandbox::new("backups");
+    let instance = tmp.0.join("gamedata/instances/pack");
+    let cfg_dir = instance.join("config");
+    let bk_dir = instance
+        .join(crate::paths::LAUNCHER_META_DIR)
+        .join("backups/20261220-120000/config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&bk_dir).unwrap();
+    fs::write(cfg_dir.join("game.cfg"), b"current-value-123").unwrap();
+    fs::write(bk_dir.join("game.cfg"), b"old-backup").unwrap();
+
+    let svc = crate::launcher_service::LauncherService::new(
+        tmp.0.clone(),
+        "test".into(),
+        crate::log::AppLogger::new(),
+    );
+    let content = svc.list_pack_content("pack").await.unwrap();
+    assert_eq!(content.backups.len(), 1);
+    assert_eq!(content.backups[0].files_count, 1);
+    assert_eq!(content.backups[0].size_bytes, b"old-backup".len() as u64);
+
+    assert!(svc.restore_pack_backup("pack", "../escape").await.is_err());
+    assert!(svc.delete_pack_backup("pack", "../escape").await.is_err());
+
+    let restored = svc
+        .restore_pack_backup("pack", "20261220-120000")
+        .await
+        .unwrap();
+    assert_eq!(restored.restored_files, 1);
+    assert_eq!(fs::read(cfg_dir.join("game.cfg")).unwrap(), b"old-backup");
+    let safety = restored.safety_backup_name.expect("safety backup created");
+    assert!(safety.starts_with("pre-restore-"));
+    let safety_file = instance
+        .join(crate::paths::LAUNCHER_META_DIR)
+        .join("backups")
+        .join(&safety)
+        .join("config/game.cfg");
+    assert_eq!(fs::read(safety_file).unwrap(), b"current-value-123");
+
+    let after_delete = svc
+        .delete_pack_backup("pack", "20261220-120000")
+        .await
+        .unwrap();
+    assert!(after_delete
+        .backups
+        .iter()
+        .all(|b| b.name != "20261220-120000"));
+    assert!(after_delete.backups.iter().any(|b| b.name == safety));
+}
+
+#[tokio::test]
+async fn reads_only_bounded_log_windows() {
+    use crate::fsutil::read_window;
+    use std::io::{Seek, SeekFrom, Write};
+    let tmp = Sandbox::new("bounded-log");
+    let path = tmp.0.join("debug.log");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(b"start").unwrap();
+    file.seek(SeekFrom::Start(8 * 1024 * 1024)).unwrap();
+    file.write_all(b"end").unwrap();
+    drop(file);
+    assert_eq!(
+        read_window(&path, 5, false).await.unwrap(),
+        (b"start".to_vec(), true)
+    );
+    assert_eq!(
+        read_window(&path, 3, true).await.unwrap(),
+        (b"end".to_vec(), true)
+    );
+}
+
+#[tokio::test]
+async fn session_totals_use_actual_times_not_unattributed_legacy_time() {
+    let tmp = Sandbox::new("stats");
+    let store = crate::storage::PlaytimeStore::new(tmp.0.clone());
+    let now = chrono::Utc::now();
+    for (days, duration) in [(1, 120), (12, 180), (35, 300)] {
+        store
+            .record_session(
+                "a",
+                duration,
+                (now - chrono::Duration::days(days)).to_rfc3339(),
+            )
+            .await
+            .unwrap();
+    }
+    let service = crate::launcher_service::LauncherService::new(
+        tmp.0.clone(),
+        "test".into(),
+        crate::log::AppLogger::new(),
+    );
+    assert_eq!(service.play_stats().await, [120, 300, 3]);
+    assert_eq!(store.get("a").await.playtime_seconds, 600);
+}

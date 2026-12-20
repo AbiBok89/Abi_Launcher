@@ -16,6 +16,7 @@ import type {
   NewsResult,
   PackAddonCategory,
   PackContentView,
+  BackupRestoreResult,
   PackStateEvent,
   PackSubfolder,
   PackView,
@@ -66,6 +67,8 @@ export interface AbiApi {
   authLogout(uuid?: string): Promise<Result<AuthState>>
   authOpenSitePage(pagePath: string): Promise<Result<void>>
 
+  libraryStatus?(openFolder?: boolean): Promise<Result<string>>
+  libraryFreeSpace?(): Promise<Result<number | null>>
   loadCatalog(): Promise<Result<CatalogResult>>
   addCustomRepo(repoInput: string, branch?: string): Promise<Result<CatalogResult>>
   removeCustomRepo(repo: string): Promise<Result<CatalogResult>>
@@ -76,11 +79,14 @@ export interface AbiApi {
     packKey: string,
     options?: { resolutions?: Record<string, ConflictChoice>; joinServer?: boolean }
   ): Promise<Result<PackView>>
+  playStats?(): Promise<Result<[number,number,number]>>
+  transfer?(control: {packKey?: string; paused?: boolean; limitKib?: number}): Promise<Result<boolean>>
   cancelOperation(packKey: string): Promise<Result<boolean>>
 
   openInstanceFolder(packKey: string, subfolder?: PackSubfolder): Promise<Result<boolean>>
   getLatestCrashReport(packKey: string): Promise<Result<CrashReportView | null>>
   getLastCrashReport(packKey: string): Promise<Result<SmartCrashReport | null>>
+  exportCrashBundle?(packKey: string): Promise<Result<string | null>>
   repairPack(packKey: string): Promise<Result<RepairPackResult>>
   listPackContent(packKey: string): Promise<Result<PackContentView>>
   togglePackAddon(
@@ -97,6 +103,13 @@ export interface AbiApi {
     packKey: string,
     category: PackAddonCategory
   ): Promise<Result<PackContentView | null>>
+  importPackAddonPaths(
+    packKey: string,
+    category: PackAddonCategory,
+    paths: string[]
+  ): Promise<Result<PackContentView>>
+  restorePackBackup(packKey: string, backupName: string): Promise<Result<BackupRestoreResult>>
+  deletePackBackup(packKey: string, backupName: string): Promise<Result<PackContentView>>
   listJava(): Promise<Result<JavaInfoView[]>>
   testJava(javaPath: string): Promise<Result<JavaInfoView>>
 
@@ -115,6 +128,8 @@ export interface AbiApi {
   openLauncherReleasePage(): Promise<Result<boolean>>
   onLauncherUpdateState(cb: (state: LauncherUpdateState) => void): () => void
 
+  onUpdatePreview?(cb: (plan: import('../shared/types').UpdatePreview | null) => void): () => void
+  confirmUpdate?(id: number, approved: boolean): Promise<Result<boolean>>
   onProgress(cb: (ev: ProgressEvent) => void): () => void
   onPackState(cb: (ev: PackStateEvent) => void): () => void
   onGameEvent(cb: (ev: GameEvent) => void): () => void

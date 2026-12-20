@@ -11,3 +11,5 @@ coverage/
 tests/.tmp/
 tools/publish/dist/
 ТЗ_для_лаунчера.md
+
+/dist-demo/

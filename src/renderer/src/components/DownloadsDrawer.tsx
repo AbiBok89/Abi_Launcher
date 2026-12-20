@@ -1,14 +1,28 @@
-import { ArrowUpCircle, CheckCircle2, Download, Loader2, X, XCircle } from 'lucide-react'
+import { jobNames, type Job, type QueueItem } from '../utils/jobs'
+import { useEffect } from 'react'
+import {
+  ArrowUpCircle,
+  CheckCircle2,
+  Download,
+  Loader2,
+  RotateCcw,
+  Trash2,
+  X,
+  XCircle
+} from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { PackView, ProgressEvent } from '@shared/types'
 import { STAGE_LABELS, formatBytes, formatSpeed } from '../utils/format'
+import { remainingTime } from '../utils/library'
 
 export interface CompletedTaskItem {
   id: string
+  packKey: string
+  job: Job
   packName: string
   action: string
   finishedAt: string
-  status: 'ok' | 'error'
+  status: 'ok' | 'error' | 'cancelled'
 }
 
 interface DownloadsDrawerProps {
@@ -17,9 +31,17 @@ interface DownloadsDrawerProps {
   packs: PackView[]
   progressByPack: Record<string, ProgressEvent>
   completedTasks: CompletedTaskItem[]
+  queued: QueueItem[]
+  removeQueued: (id: number) => void
+  paused: Record<string, boolean>
+  limitKib: number
+  changeLimit: (value:number) => void
+  onPause: (key:string,value:boolean) => void
+  onRetry: (job: Job) => void
   onCancelOp: (packKey: string) => void
   onTriggerUpdate: (packKey: string) => void
   onSelectPack: (packKey: string) => void
+  onClearHistory?: () => void
 }
 
 export function DownloadsDrawer({
@@ -28,14 +50,39 @@ export function DownloadsDrawer({
   packs,
   progressByPack,
   completedTasks,
+  queued, removeQueued, paused, limitKib, changeLimit, onPause, onRetry,
   onCancelOp,
   onTriggerUpdate,
-  onSelectPack
+  onSelectPack,
+  onClearHistory
 }: DownloadsDrawerProps) {
-  const activeOps = Object.values(progressByPack)
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose, open])
+
+  const activeOps = Object.values(progressByPack).map(op => paused[op.packKey] ? { ...op, speed: 0 } : op)
   const pendingUpdates = packs.filter(
-    (p) => (p.status === 'update-available' || p.status === 'conflict') && !progressByPack[p.key]
+    (p) => (p.status === 'update-available' || p.status === 'conflict') && !progressByPack[p.key] && !queued.some(job => job.packKey === p.key)
   )
+
+  const totalBytesDone = activeOps.reduce((sum, op) => sum + (op.bytesTotal > 0 ? op.bytesDone : 0), 0)
+  const totalBytes = activeOps.reduce((sum, op) => sum + (op.bytesTotal > 0 ? op.bytesTotal : 0), 0)
+  const totalSpeed = activeOps.reduce((sum, op) => sum + Math.max(0, op.speed || 0), 0)
+  const overallPercent =
+    totalBytes > 0 ? Math.min(100, Math.round((totalBytesDone / totalBytes) * 100)) : null
+  const overallEta =
+    totalBytes > totalBytesDone && totalSpeed > 0
+      ? (() => {
+          const s = Math.ceil((totalBytes - totalBytesDone) / totalSpeed)
+          if (!Number.isFinite(s) || s <= 0) return ''
+          return s >= 60 ? `≈ ${Math.ceil(s / 60)} мин` : `≈ ${s} с`
+        })()
+      : ''
 
   return (
     <AnimatePresence>
@@ -76,6 +123,55 @@ export function DownloadsDrawer({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-6">
+              <label className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                Скорость загрузки
+                <select className="rounded-lg bg-slate-100 dark:bg-slate-800 px-3 py-2" value={limitKib}
+                  onChange={e => changeLimit(Number(e.target.value))}>
+                  <option value={0}>Без ограничения</option>
+                  {[512,1024,2048,5120,10240,20480,51200].map(rate =>
+                    <option key={rate} value={rate}>{rate === 512 ? '512 КБ/с' : rate / 1024 + ' МБ/с'}</option>)}
+                </select>
+              </label>
+              {queued.length > 0 && <section aria-label="Очередь" className="space-y-2 text-xs dark:text-slate-200">
+                <h4 className="font-semibold">В очереди · {queued.length}</h4>
+                {queued.map((item, index) => <div key={item.id} className="flex items-center gap-3 rounded-lg border border-slate-500/20 p-3">
+                  <span className="text-emerald-500">{index+1}</span>
+                  <span className="min-w-0 flex-1 truncate">{packs.find(p=>p.key===item.packKey)?.name ?? item.packKey} · {jobNames[item.kind]}</span>
+                  <button className="text-rose-400" onClick={()=>removeQueued(item.id)}>Убрать</button>
+                </div>)}
+              </section>}
+              {/* Overall summary when multiple or byte-tracked ops run */}
+              {activeOps.length > 0 && (totalBytes > 0 || activeOps.length > 1) && (
+                <section
+                  aria-label="Общий прогресс загрузок"
+                  className="p-3.5 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08] space-y-2"
+                >
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                      Всего операций: {activeOps.length}
+                    </span>
+                    <span className="font-mono-tabular text-[11px] text-slate-600 dark:text-slate-300">
+                      {overallPercent !== null ? `${overallPercent}%` : 'В процессе'}
+                      {totalSpeed > 0 ? ` · ${formatSpeed(totalSpeed)}` : ''}
+                      {overallEta ? ` · ${overallEta}` : ''}
+                    </span>
+                  </div>
+                  {overallPercent !== null && (
+                    <div className="h-1.5 w-full rounded-full bg-emerald-950/15 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-600 dark:bg-emerald-400 transition-[width] duration-200"
+                        style={{ width: `${overallPercent}%` }}
+                      />
+                    </div>
+                  )}
+                  {totalBytes > 0 && (
+                    <div className="text-[11px] font-mono-tabular text-slate-600 dark:text-slate-400">
+                      {formatBytes(totalBytesDone)} / {formatBytes(totalBytes)}
+                    </div>
+                  )}
+                </section>
+              )}
+
               {/* Active operations */}
               <section className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -90,7 +186,8 @@ export function DownloadsDrawer({
                 {activeOps.length === 0 ? (
                   <div className="py-6 px-4 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500 dark:text-slate-400">
                     Нет активных загрузок. Установите сборку или запустите проверку — прогресс
-                    отобразится здесь без ухода с текущей страницы.
+                    отобразится здесь без ухода с текущей страницы. При обрыве сети или отмене уже
+                    проверенные файлы сохраняются в кеше.
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -102,6 +199,7 @@ export function DownloadsDrawer({
                           : op.filesTotal > 0
                             ? Math.min(100, Math.round((op.filesDone / op.filesTotal) * 100))
                             : null
+                      const eta = remainingTime(op)
 
                       return (
                         <div
@@ -119,6 +217,11 @@ export function DownloadsDrawer({
                             >
                               {packName}
                             </button>
+                            {op.cancellable && (paused[op.packKey] || ['download','java','minecraft','loader'].includes(op.stage)) &&
+                              <button className="shrink-0 text-xs font-semibold text-emerald-500 hover:underline"
+                                onClick={() => onPause(op.packKey,!paused[op.packKey])}>
+                                {paused[op.packKey] ? 'Продолжить' : 'Пауза'}
+                              </button>}
                             {op.cancellable && (
                               <button
                                 type="button"
@@ -130,14 +233,15 @@ export function DownloadsDrawer({
                             )}
                           </div>
 
-                          <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                            <span className="inline-flex items-center gap-1.5">
-                              <Loader2 className="w-3 h-3 animate-spin text-emerald-500" />
-                              {STAGE_LABELS[op.stage]}
+                          <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 gap-2">
+                            <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                              <Loader2 className="w-3 h-3 animate-spin text-emerald-500 shrink-0" />
+                              <span className="truncate">{paused[op.packKey] ? 'Загрузка приостановлена' : STAGE_LABELS[op.stage]}</span>
                             </span>
-                            <span className="font-mono-tabular">
+                            <span className="font-mono-tabular whitespace-nowrap shrink-0">
                               {percent !== null ? `${percent}%` : '…'}
                               {op.speed > 0 ? ` · ${formatSpeed(op.speed)}` : ''}
+                              {eta ? ` · ${eta}` : ''}
                             </span>
                           </div>
 
@@ -150,14 +254,14 @@ export function DownloadsDrawer({
                             />
                           </div>
 
-                          <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 gap-2">
-                            <span className="truncate">{op.label}</span>
-                            <span className="font-mono-tabular whitespace-nowrap shrink-0">
+                          <div className="flex flex-wrap items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 gap-x-2 gap-y-1">
+                            <span className="truncate max-w-full">{op.label}</span>
+                            <span className="font-mono-tabular whitespace-nowrap shrink-0 ml-auto">
+                              {op.filesTotal > 0 ? `${op.filesDone}/${op.filesTotal} файлов` : ''}
+                              {op.filesTotal > 0 && op.bytesTotal > 0 ? ' · ' : ''}
                               {op.bytesTotal > 0
                                 ? `${formatBytes(op.bytesDone)} / ${formatBytes(op.bytesTotal)}`
-                                : op.filesTotal > 0
-                                  ? `${op.filesDone} / ${op.filesTotal} файлов`
-                                  : ''}
+                                : ''}
                             </span>
                           </div>
                         </div>
@@ -204,40 +308,71 @@ export function DownloadsDrawer({
 
               {/* Completed history */}
               <section className="space-y-3">
-                <h4 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  Недавние операции за сессию
-                </h4>
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    Недавние операции за сессию
+                  </h4>
+                  {completedTasks.length > 0 && onClearHistory && (
+                    <button
+                      type="button"
+                      onClick={onClearHistory}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Очистить</span>
+                    </button>
+                  )}
+                </div>
                 {completedTasks.length === 0 ? (
                   <div className="text-xs text-slate-400 dark:text-slate-500">
                     Завершённые операции этой сессии появятся здесь.
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                    {completedTasks.map((task) => (
-                      <div
-                        key={task.id}
-                        className="py-2.5 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          {task.status === 'ok' ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                              {task.packName}
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {task.action}
+                  <div aria-label="История операций" className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {completedTasks.map((task) => {
+                      const canRetry =
+                        (task.status === 'error' || task.status === 'cancelled') &&
+                        Boolean(task.packKey) &&
+                        packs.some((p) => p.key === task.packKey)
+                      return (
+                        <div
+                          key={task.id}
+                          className="py-2.5 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {task.status === 'ok' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            ) : task.status === 'cancelled' ? (
+                              <RotateCcw className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                                {task.packName}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {task.action}
+                              </div>
                             </div>
                           </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {canRetry && (
+                              <button
+                                type="button"
+                                onClick={() => onRetry(task.job)}
+                                className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                              >
+                                Повторить
+                              </button>
+                            )}
+                            <span className="text-[11px] font-mono-tabular text-slate-400">
+                              {task.finishedAt}
+                            </span>
+                          </div>
                         </div>
-                        <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
-                          {task.finishedAt}
-                        </span>
-                      </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 )}
               </section>

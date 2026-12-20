@@ -84,6 +84,8 @@ if (typeof window !== 'undefined' && !window.abi) {
     authLogout: (uuid) => call('auth_logout', { uuid: uuid ?? null }),
     authOpenSitePage: (pagePath) => call('auth_open_site_page', { pagePath }),
 
+    libraryStatus: (openFolder = false) => call('library_status', { openFolder }),
+    libraryFreeSpace: () => call('library_free_space'),
     loadCatalog: () => call('catalog_load'),
     addCustomRepo: (repoInput, branch) =>
       call('catalog_add_repo', { repoInput, branch: branch ?? null }),
@@ -94,12 +96,15 @@ if (typeof window !== 'undefined' && !window.abi) {
       call('pack_install', { packKey, resolutions: resolutions ?? null }),
     playPack: (packKey, options) =>
       call('pack_play', { packKey, options: options ?? null }),
+    playStats: () => call('play_stats'),
+    transfer: control => call('pack_transfer', control),
     cancelOperation: (packKey) => call('pack_cancel', { packKey }),
 
     openInstanceFolder: (packKey, subfolder) =>
       call('pack_open_folder', { packKey, subfolder: subfolder ?? null }),
     getLatestCrashReport: (packKey) => call('pack_latest_crash_report', { packKey }),
     getLastCrashReport: (packKey) => call('get_last_crash_report', { packKey }),
+    exportCrashBundle: (packKey) => call('pack_export_crash_bundle', { packKey }),
     repairPack: (packKey) => call('repair_pack', { packKey }),
     listPackContent: (packKey) => call('pack_list_content', { packKey }),
     togglePackAddon: (packKey, category, fileName) =>
@@ -107,6 +112,12 @@ if (typeof window !== 'undefined' && !window.abi) {
     deletePackAddon: (packKey, category, fileName) =>
       call('pack_delete_addon', { packKey, category, fileName }),
     importPackAddon: (packKey, category) => call('pack_import_addon', { packKey, category }),
+    importPackAddonPaths: (packKey, category, paths) =>
+      call('pack_import_addon_paths', { packKey, category, paths }),
+    restorePackBackup: (packKey, backupName) =>
+      call('pack_restore_backup', { packKey, backupName }),
+    deletePackBackup: (packKey, backupName) =>
+      call('pack_delete_backup', { packKey, backupName }),
     listJava: () => call('java_list'),
     testJava: (javaPath) => call('java_test', { javaPath }),
 
@@ -125,6 +136,8 @@ if (typeof window !== 'undefined' && !window.abi) {
     openLauncherReleasePage: () => call('launcher_update_open_release_page'),
     onLauncherUpdateState: (cb) => subscribe('launcherUpdate:state', cb),
 
+    onUpdatePreview: (cb) => subscribe('pack:preview', cb),
+    confirmUpdate: (id, approved) => call('pack_confirm_update', { id, approved }),
     onProgress: (cb) => subscribe('pack:progress', cb),
     onPackState: (cb) => subscribe('pack:state', cb),
     onGameEvent: (cb) => subscribe('game:event', cb),

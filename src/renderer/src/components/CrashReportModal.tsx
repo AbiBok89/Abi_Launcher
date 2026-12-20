@@ -5,9 +5,11 @@ import {
   Check,
   Copy,
   Cpu,
+  FileArchive,
   FolderOpen,
   HardDrive,
   Lightbulb,
+  Loader2,
   MemoryStick,
   Monitor,
   Puzzle,
@@ -21,6 +23,8 @@ interface CrashReportModalProps {
   report: SmartCrashReport | null
   onClose: () => void
   onOpenFolder: (packKey: string, subfolder?: PackSubfolder) => void
+  onResolve:(packKey:string,tab:'settings'|'files'|'console')=>void
+  onExportBundle?: (packKey: string) => Promise<void>
   onCopyNotice?: () => void
 }
 
@@ -64,9 +68,10 @@ export function CrashReportModal({
   report,
   onClose,
   onOpenFolder,
-  onCopyNotice
+  onResolve, onExportBundle, onCopyNotice
 }: CrashReportModalProps) {
   const [copied, setCopied] = useState(false)
+  const [exporting, setExporting] = useState(false)
 
   useEffect(() => {
     setCopied(false)
@@ -90,6 +95,16 @@ export function CrashReportModal({
       window.setTimeout(() => setCopied(false), 2000)
     } catch {
       /* ignore */
+    }
+  }
+
+  const handleExportBundle = async () => {
+    if (!report || !onExportBundle || exporting) return
+    setExporting(true)
+    try {
+      await onExportBundle(report.packKey)
+    } finally {
+      setExporting(false)
     }
   }
 
@@ -172,6 +187,11 @@ export function CrashReportModal({
                 </div>
               </div>
 
+              <div className="shortcuts">
+                {(report.diagnosisCategory==='oom'||report.diagnosisCategory==='java')&&<button className="thinBtn" onClick={()=>onResolve(report.packKey,'settings')}>Проверить Java и память</button>}
+                <button className="thinBtn" onClick={()=>onResolve(report.packKey,'files')}>Проверить файлы и моды</button>
+                <button className="thinBtn" onClick={()=>onResolve(report.packKey,'console')}>Открыть консоль</button>
+              </div>
               {/* Crash File Path */}
               {report.crashFilePath && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-xs">
@@ -216,7 +236,23 @@ export function CrashReportModal({
                 <span>Папка логов</span>
               </button>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {onExportBundle && (
+                  <button
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => void handleExportBundle()}
+                    title="Сохранить доступные логи, список модов и запрос для Gemini. Перед отправкой проверьте содержимое архива."
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg border border-emerald-500/40 bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 transition-colors disabled:opacity-50"
+                  >
+                    {exporting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <FileArchive className="w-3.5 h-3.5" />
+                    )}
+                    <span>{exporting ? 'Сборка…' : 'Архив логов (.zip)'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleCopy()}

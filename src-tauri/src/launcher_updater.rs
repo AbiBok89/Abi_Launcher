@@ -161,10 +161,12 @@ pub fn select_launcher_asset(
                 |n, _| n.ends_with(".exe"),
             ]);
         }
+        // A portable EXE is never a silent NSIS installer, even when listed first.
         return find_by(&[
-            |n, arch| n.ends_with(".exe") && !n.contains("portable") && (arch == "aarch64" && n.contains("arm64") || arch != "aarch64" && !n.contains("arm64")),
-            |n, _| n.ends_with(".exe") && n.contains("portable"),
-            |n, _| n.ends_with(".exe"),
+            |n, arch| n.ends_with(".exe") && (n.contains("setup") || n.contains("installer"))
+                && !n.contains("portable") && (arch == "aarch64") == n.contains("arm64"),
+            |n, arch| (arch == "x86_64" && n.ends_with("-win-x64.exe"))
+                || (arch == "aarch64" && n.ends_with("-win-arm64.exe")),
         ]);
     }
 
