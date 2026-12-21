@@ -570,6 +570,26 @@ async fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
+fn allowed_authlib_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    if !url.username().is_empty() || url.password().is_some() || !url.has_host() {
+        return false;
+    }
+    url.scheme() == "https"
+        || (cfg!(debug_assertions) && url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
+}
+
+#[test]
+fn authlib_requires_https_outside_local_development() {
+    assert!(allowed_authlib_url("https://abiclub.of.by/agent.jar"));
+    assert_eq!(allowed_authlib_url("http://localhost:3000/agent.jar"), cfg!(debug_assertions));
+    for url in ["http://localhost.example.org", "http://127.0.0.1.example.org",
+                "http://localhost@example.org", "https://user@example.org", "file:///agent.jar"] {
+        assert!(!allowed_authlib_url(url));
+    }
+}
+
 pub async fn ensure_authlib_injector(
     ep: &ResolvedAuthEndpoint,
     fallback_http: &Client,
@@ -648,12 +668,11 @@ pub async fn ensure_authlib_injector(
         ));
     };
 
-    let is_local_http = dl_url.starts_with("http://localhost") || dl_url.starts_with("http://127.0.0.1");
-    if !dl_url.starts_with("https://") && !is_local_http {
+    if !allowed_authlib_url(&dl_url) {
         return Err(LauncherError::new(
             ErrorCode::Integrity,
             "Небезопасный URL для authlib-injector",
-            format!("Загрузка authlib-injector разрешена только по HTTPS: {dl_url}"),
+            "Для загрузки authlib-injector нужен HTTPS-адрес без логина и пароля.",
         ));
     }
 

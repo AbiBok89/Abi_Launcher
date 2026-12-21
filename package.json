@@ -1,7 +1,7 @@
 {
   "name": "abilauncher",
   "productName": "AbiLauncher",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "AbiLauncher — лаунчер Minecraft Java Edition для авторских сборок",
   "author": "AbiBok89",
   "license": "MIT",
@@ -16,8 +16,8 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
-    "dist:win": "tauri build",
-    "dist:linux": "tauri build",
+    "dist:win": "tauri build --no-bundle",
+    "dist:linux": "tauri build --bundles appimage",
     "pack-tool": "tsx --tsconfig tsconfig.node.json tools/publish/build-manifest.ts"
   },
   "overrides": {

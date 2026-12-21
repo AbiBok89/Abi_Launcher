@@ -221,6 +221,18 @@ fn launcher_updater_semver_and_assets() {
         select_launcher_asset(&standalone_assets, "windows", "x86_64", InstallMode::Portable)
             .unwrap();
     assert_eq!(standalone_p.name, "AbiLauncher.exe");
+    for (name, url) in [
+        ("AbiLauncher.exe", "https://github.com/example/other/releases/download/v0.6.2/AbiLauncher.exe"),
+        ("AbiLauncher.exe", "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.6.2/other.exe"),
+        ("other.exe", "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.6.2/other.exe"),
+        ("AbiLauncher-0.6.2-x64-setup.exe", "https://github.com/AbiBok89/Abi_Launcher/releases/download/v0.6.2/AbiLauncher-0.6.2-x64-setup.exe"),
+    ] {
+        let candidate = GitHubReleaseAsset {
+            name: name.into(), browser_download_url: url.into(),
+            size: 123, digest: Some(format!("sha256:{}", "a".repeat(64))),
+        };
+        assert!(select_launcher_asset(&[candidate], "windows", "x86_64", InstallMode::Portable).is_none());
+    }
 
     assert!(select_launcher_asset(&standalone_assets, "windows", "x86_64", InstallMode::Installer).is_none());
     let mut mixed = standalone_assets;

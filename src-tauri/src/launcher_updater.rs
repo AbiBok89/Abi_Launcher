@@ -132,53 +132,34 @@ pub fn select_launcher_asset(
     arch: &str,
     install_mode: InstallMode,
 ) -> Option<LauncherReleaseAssetInfo> {
-    let valid: Vec<&GitHubReleaseAsset> = assets
-        .iter()
-        .filter(|a| a.size > 0 && is_allowed_url(&a.browser_download_url))
-        .collect();
-
-    let find_by = |preds: &[fn(&str, &str) -> bool]| -> Option<LauncherReleaseAssetInfo> {
-        for pred in preds {
-            if let Some(hit) = valid.iter().find(|a| pred(&a.name.to_ascii_lowercase(), arch)) {
-                return Some(LauncherReleaseAssetInfo {
-                    name: hit.name.clone(),
-                    url: hit.browser_download_url.clone(),
-                    size: hit.size,
-                    sha256: parse_sha256_digest(hit.digest.as_deref()),
-                });
-            }
+    // Only distribution artifacts from the official release are executable updates.
+    let origin = "https://github.com/AbiBok89/Abi_Launcher/releases/download/";
+    let version = Regex::new(r"^v[0-9]+\.[0-9]+\.[0-9]+$").unwrap();
+    assets.iter().find_map(|asset| {
+        let path = asset.browser_download_url.strip_prefix(origin)?;
+        let (tag, name) = path.split_once('/')?;
+        if !is_allowed_url(&asset.browser_download_url)
+            || !version.is_match(tag) || name != asset.name || asset.size == 0 {
+            return None;
         }
-        None
-    };
-
-    if os == "windows" {
-        if install_mode == InstallMode::Portable {
-            return find_by(&[
-                |n, arch| n.ends_with(".exe") && n.contains("portable") && (arch == "aarch64" && n.contains("arm64") || arch != "aarch64" && !n.contains("arm64")),
-                |n, _| n.ends_with(".exe") && n.contains("portable"),
-                |n, _| n == "abilauncher.exe",
-                |n, arch| n.ends_with(".exe") && !n.contains("setup") && !n.contains("installer") && (arch == "aarch64" && n.contains("arm64") || arch != "aarch64" && !n.contains("arm64")),
-                |n, _| n.ends_with(".exe"),
-            ]);
-        }
-        // A portable EXE is never a silent NSIS installer, even when listed first.
-        return find_by(&[
-            |n, arch| n.ends_with(".exe") && (n.contains("setup") || n.contains("installer"))
-                && !n.contains("portable") && (arch == "aarch64") == n.contains("arm64"),
-            |n, arch| (arch == "x86_64" && n.ends_with("-win-x64.exe"))
-                || (arch == "aarch64" && n.ends_with("-win-arm64.exe")),
-        ]);
-    }
-
-    if os == "linux" {
-        return find_by(&[
-            |n, _| n.ends_with(".appimage"),
-            |n, _| n.ends_with(".deb"),
-            |n, _| n.ends_with(".tar.gz"),
-        ]);
-    }
-
-    None
+        let v = &tag[1..];
+        let matches = match (os, arch, install_mode) {
+            ("windows", "x86_64", InstallMode::Portable) =>
+                name == "AbiLauncher.exe" || name == format!("AbiLauncher-{v}-win-x64-portable.exe"),
+            ("windows", "x86_64", InstallMode::Installer) =>
+                name == format!("AbiLauncher-{v}-x64-setup.exe")
+                    || name == format!("AbiLauncher_{v}_x64-setup.exe")
+                    || name == format!("AbiLauncher-{v}-win-x64.exe"),
+            ("linux", "x86_64", InstallMode::Portable) => name == "AbiLauncher-linux-x86_64.AppImage",
+            _ => false,
+        };
+        matches.then(|| LauncherReleaseAssetInfo {
+            name: asset.name.clone(),
+            url: asset.browser_download_url.clone(),
+            size: asset.size,
+            sha256: parse_sha256_digest(asset.digest.as_deref()),
+        })
+    })
 }
 
 fn sanitize_asset_filename(name: &str) -> AppResult<String> {
@@ -475,7 +456,8 @@ impl LauncherUpdater {
             std::env::consts::OS,
             std::env::consts::ARCH,
             cur_st.install_mode,
-        );
+        ).filter(|a| a.sha256.is_some() && a.url ==
+            format!("https://github.com/AbiBok89/Abi_Launcher/releases/download/{}/{}", parsed.tag_name, a.name));
         let release_url = parsed
             .html_url
             .unwrap_or_else(|| LAUNCHER_RELEASES_PAGE_URL.to_string());
