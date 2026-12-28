@@ -6,6 +6,7 @@ import { formatBytes, formatDateRu } from '../utils/format'
 function category(path: string) {
   switch (path.split('/')[0].toLowerCase()) {
     case 'mods': return 'Моды'
+    case 'kubejs': case 'scripts': return 'Скрипты и рецепты'
     case 'config': case 'defaultconfigs': return 'Настройки'
     case 'resourcepacks': return 'Ресурс-паки'
     case 'shaderpacks': return 'Шейдеры'
@@ -47,6 +48,14 @@ export function UpdatePreviewDialog({ plan }: { plan: UpdatePreview }) {
       setPending(false)
     }
   }
+  const names=(paths:string[])=>paths.map(p=>/^mods\/(.+?)[-_]([vV]?\d[^/]*?)\.jar$/i.exec(p)).filter(m=>m!==null)
+  const old=names(plan.removed)
+  const changes=names(plan.added).flatMap(m=>{
+    const candidates=old.filter(o=>o[1]===m[1])
+    return candidates.length===1?[m[1]+' · '+candidates[0][2]+' → '+m[2]]:[]
+  })
+  const counts=new Map<string,number>()
+  for(const path of [...plan.added,...plan.replaced,...plan.removed])counts.set(category(path),(counts.get(category(path))??0)+1)
   const hasFiles = groups.some(group => group.paths.length)
   return (
     <dialog ref={dialog} aria-labelledby="preview-name" onCancel={e => { e.preventDefault(); void respond(false) }}
@@ -70,6 +79,13 @@ export function UpdatePreviewDialog({ plan }: { plan: UpdatePreview }) {
             <div><span className="flex items-center gap-2 text-xs text-slate-400"><HardDrive size={14}/>Нужно на диске</span>
               <strong className="mt-1 block text-lg">{formatBytes(plan.required)}</strong></div>
           </div>
+          <div className="flex flex-wrap gap-2 text-xs">
+            {[...counts].map(([cat,n])=><button key={cat} onClick={()=>setFilter(cat)} className="rounded-lg border border-white/10 px-2 py-1 hover:border-emerald-400">{cat} · {n}</button>)}
+            {!!plan.kept.length&&<span className="p-1 text-emerald-300">Останутся без замены · {plan.kept.length}</span>}
+          </div>
+          {changes.length>0&&<div className="text-xs text-slate-300">Смена версий по именам файлов{changes.slice(0,6).map((text,i)=><div key={i} className="mt-1 break-all font-mono text-emerald-300">{text}</div>)}</div>}
+          {!!plan.requiredConfigs?.length&&<details className="text-xs text-amber-300"><summary className="cursor-pointer">Обязательные изменения настроек · {plan.requiredConfigs.length}</summary>{plan.requiredConfigs.map(p=><div key={p}>{p}</div>)}</details>}
+          {!!plan.extraMods&&counts.has('Моды')&&<p className="text-xs text-amber-200">Своих модов · {plan.extraMods}. После обновления проверьте совместимость в разделе «Файлы и моды».</p>}
           {hasFiles ? <>
             <div className="flex items-center gap-2">
               <label className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-white/15 px-3 focus-within:border-emerald-400">
@@ -78,11 +94,11 @@ export function UpdatePreviewDialog({ plan }: { plan: UpdatePreview }) {
               </label>
               <select aria-label="Категория файлов" className="rounded-lg border border-white/15 bg-[#101720] px-2 py-2"
                 value={filter} onChange={e => setFilter(e.target.value)}>
-                {['Все файлы','Моды','Настройки','Ресурс-паки','Шейдеры','Прочее'].map(c => <option key={c}>{c}</option>)}
+                {['Все файлы','Моды','Скрипты и рецепты','Настройки','Ресурс-паки','Шейдеры','Прочее'].map(c => <option key={c}>{c}</option>)}
               </select>
             </div>
             <div className="divide-y divide-white/10">
-              {visible.map(group => <details key={group.label} open={query !== '' || undefined}>
+              {visible.map(group => <details key={group.label} open={query !== '' || filter!=='Все файлы' || undefined}>
                 <summary className={'cursor-pointer py-2 font-medium ' + group.color}>{group.label} · {group.paths.length}</summary>
                 <ul className="max-h-40 overflow-auto pb-2 font-mono text-xs text-slate-300">
                   {group.paths.map(path => (

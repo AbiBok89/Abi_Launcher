@@ -49,6 +49,8 @@ pub fn default_pack_path() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct PackOverride {
     #[serde(default)]
+    pub resolution: Option<Resolution>,
+    #[serde(default)]
     pub memory_mb: Option<u32>,
     #[serde(default)]
     pub java_path: Option<String>,
@@ -424,7 +426,18 @@ pub struct BackupRestoreResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModChange {
+    pub version:String,
+    pub date:String,
+    pub added:Vec<String>,
+    pub updated:Vec<String>,
+    pub removed:Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PackContentView {
+    #[serde(default)]
+    pub history:Vec<ModChange>,
     pub addons: Vec<PackAddonItem>,
     pub backups: Vec<PackBackupItem>,
     pub instance_exists: bool,
@@ -571,6 +584,7 @@ pub struct LauncherUpdateState {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayOptions {
+    pub safe_mode: Option<bool>,
     pub resolutions: Option<HashMap<String, ConflictChoice>>,
     pub join_server: Option<bool>,
 }
@@ -599,6 +613,9 @@ pub struct CatalogJson {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackInfoJson {
+    #[serde(skip)] pub digest:Option<String>,
+    #[serde(skip)] pub channel:String,
+    #[serde(skip)] pub block:Option<String>,
     pub schema_version: u32,
     pub id: String,
     pub name: String,
@@ -653,6 +670,8 @@ pub enum ManifestFileSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestFile {
+    #[serde(default)]
+    pub policy: Option<crate::config_policy::Policy>,
     pub path: String,
     pub size: u64,
     pub sha256: String,
@@ -666,6 +685,8 @@ pub struct ManifestFile {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawManifestFile {
+    #[serde(default)]
+    pub policy: Option<crate::config_policy::Policy>,
     pub path: String,
     pub size: u64,
     pub sha256: String,

@@ -48,10 +48,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install npm dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Build AppImage
-        run: npx tauri build --bundles appimage
+        run: npm run dist:linux -- -- --locked
 
       - name: Rename AppImage asset
         run: |
@@ -70,9 +70,28 @@ jobs:
         if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.release_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = true
           gh release upload "$TAG" AbiLauncher-linux-x86_64.AppImage --clobber
+
+  review-draft:
+    if: ${{ inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/v') }}
+    needs: build-appimage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check both draft hashes against VirusTotal
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: node tools/release-review.mjs "$TAG"

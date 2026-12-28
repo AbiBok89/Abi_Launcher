@@ -47,7 +47,7 @@ type StateEmitter = Arc<dyn Fn(PackStateEvent) + Send + Sync>;
 type GameEmitter = Arc<dyn Fn(GameEvent) + Send + Sync>;
 type CrashEmitter = Arc<dyn Fn(CrashReportView) + Send + Sync>;
 
-struct ActiveOpGuard {
+pub(crate) struct ActiveOpGuard {
     ops: Arc<StdMutex<HashMap<String, CancelToken>>>,
     key: String,
 }
@@ -196,7 +196,7 @@ impl LauncherService {
         }
     }
 
-    fn acquire_op(&self, pack_key: &str) -> AppResult<(CancelToken, ActiveOpGuard)> {
+    pub(crate) fn acquire_op(&self, pack_key: &str) -> AppResult<(CancelToken, ActiveOpGuard)> {
         if self
             .running_packs
             .lock()
@@ -239,6 +239,7 @@ impl LauncherService {
     {
         let root = self.library_root(true).await?;
         let lease = crate::library::acquire(&root, pack_key, runtime)?;
+        crate::recovery::recover(&root.join("instances").join(pack_key))?;
         crate::restore::recover(&root.join("instances").join(pack_key)).await?;
         Ok(lease)
     }
@@ -722,7 +723,7 @@ impl LauncherService {
                     cat.fetch_pack_info(&entry.source_ref, cancel).await
                 };
                 match info_res {
-                    Ok(latest_info) if latest_info.version == inst_v => {
+                    Ok(latest_info) if latest_info.version == inst_v && latest_info.digest.is_none() => {
                         self.log.info(
                             "launcher",
                             format!(
@@ -1036,6 +1037,7 @@ impl LauncherService {
             let manifest = match fetched {
                 Ok((_, m)) => m,
                 Err(err) => {
+                    if !matches!(err.code, ErrorCode::Offline | ErrorCode::GithubUnavailable){return Err(err)}
                     if let Some(local_m) = read_local_manifest(&instance_dir).await {
                         self.log.warn(
                             "repair",
@@ -1229,7 +1231,7 @@ impl LauncherService {
             .sync_and_prepare_inner(pack_key, "play", &resolutions, false, &cancel)
             .await;
 
-        let (mut view, pack_info, _manifest, runtime, instance_dir) = match prepared {
+        let (mut view, pack_info, launch_manifest, runtime, instance_dir) = match prepared {
             Ok(v) => v,
             Err(e) => {
                 if e.code != ErrorCode::Conflict {
@@ -1274,7 +1276,7 @@ impl LauncherService {
             pack_key: pack_key.to_string(),
             operation: "play".to_string(),
             stage: Stage::Launch,
-            label: "Запуск Minecraft...".to_string(),
+            label: "Проверка модуля авторизации".to_string(),
             bytes_done: 0,
             bytes_total: 0,
             files_done: 0,
@@ -1296,17 +1298,36 @@ impl LauncherService {
         )
         .await?;
 
+        self.emit_progress(ProgressEvent {
+            pack_key: pack_key.into(), operation:"play".into(), stage: Stage::Launch,
+            label: if options.safe_mode==Some(true) {"Запуск без дополнительных модов"} else {"Запуск Java"}.into(),
+            bytes_done:0, bytes_total:0,files_done:0,files_total:0,speed:0,cancellable:false,
+        });
         let yggdrasil_auth = Some(YggdrasilLaunchAuth {
             access_token: &session.access_token,
             authlib_injector_path: &agent_path,
             yggdrasil_url: &ep.status.active_yggdrasil_url,
         });
 
+        let safe_mods = if options.safe_mode.unwrap_or(false) {
+            let mut managed = Self::managed_paths_set(&instance_dir).await;
+            managed.extend(launch_manifest.files.iter().map(|f| f.path.to_ascii_lowercase()));
+            match crate::recovery::disable(&instance_dir, &managed) {
+                Ok(guard) => Some(guard),
+                Err(e) => {
+                    view.status = PackStatus::Error;
+                    view.last_error = Some(e.to_user_error());
+                    self.emit_pack_state(&view).await;
+                    return Err(e);
+                }
+            }
+        } else { None };
         let this_start = self.clone();
         let key_start = pack_key.to_string();
         let pack_name_start = view.name.clone();
         let mut start_view = view.clone();
 
+        let successful_root=(!options.safe_mode.unwrap_or(false)).then(||instance_dir.clone());
         let this_exit = self.clone();
         let key_exit = pack_key.to_string();
         let exit_view_template = view.clone();
@@ -1319,7 +1340,7 @@ impl LauncherService {
             &instance_dir,
             &profile,
             memory_mb,
-            &settings.resolution,
+            ov.and_then(|o|o.resolution.as_ref()).unwrap_or(&settings.resolution),
             extra_jvm,
             jvm_preset,
             pack_info.server.as_ref(),
@@ -1350,6 +1371,7 @@ impl LauncherService {
             },
             move |report| {
                 // Keep the pack locked until the game exits, even after play_pack returns.
+                drop(safe_mods);
                 drop(game_lease);
                 let any_still_running = if let Ok(mut rp) = this_exit.running_packs.lock() {
                     rp.remove(&key_exit);
@@ -1372,6 +1394,9 @@ impl LauncherService {
                     {
                         next_view.playtime_seconds = updated_pt.playtime_seconds;
                         next_view.last_played_at = updated_pt.last_played_at;
+                    }
+                    if report.exit_code==Some(0)&&report.smart_crash.is_none(){
+                        if let Some(root)=successful_root { let _=crate::vault::mark_success(root).await; }
                     }
                     if let Some(smart) = report.smart_crash {
                         if let Ok(mut crashes) = this2.last_crash_reports.lock() {
@@ -1503,7 +1528,7 @@ impl LauncherService {
         }
     }
 
-    async fn managed_paths_set(instance_dir: &Path) -> HashSet<String> {
+    pub(crate) async fn managed_paths_set(instance_dir: &Path) -> HashSet<String> {
         let mut set = HashSet::new();
         if let Some(state) = read_pack_state(instance_dir).await {
             for rel in state.managed.keys() {
@@ -1520,6 +1545,7 @@ impl LauncherService {
             return Ok(PackContentView {
                 addons: Vec::new(),
                 backups: Vec::new(),
+                history: vec![],
                 instance_exists: false,
             });
         }
@@ -1677,6 +1703,7 @@ impl LauncherService {
         Ok(PackContentView {
             addons,
             backups,
+            history: crate::pack_updater::mod_history(&instance_dir).await,
             instance_exists: true,
         })
     }
@@ -1897,6 +1924,14 @@ impl LauncherService {
         }
         rel_files.sort();
         Ok(rel_files)
+    }
+
+    pub async fn snapshot_pack(&self, key: &str) -> AppResult<PackContentView> {
+        let (cancel, _guard) = self.acquire_op(key)?;
+        let _lease = self.lock_library(key, false).await?;
+        let dir = self.instance_dir_for_pack(key).await?;
+        crate::recovery::snapshot(&dir, &cancel).await?;
+        self.list_pack_content(key).await
     }
 
     pub async fn restore_pack_backup(

@@ -19,7 +19,7 @@ function preview(items){
  const packs=items.map(i=>i.pack)
  const cfg={theme:'dark',resizableWindow:true,defaultMemoryMb:8192,installDir:'D:/Demo',javaPath:null,customRepos:[],resolution:{width:1280,height:720,fullscreen:false},afterLaunch:'keep',fullVerifyOnLaunch:false,autoJoinServer:false,extraJvmArgs:'',packOverrides:{},discordRpcEnabled:false}
  const acct={accounts:location.hash==='#login'?[]:[{username:'Player',uuid:'demo',expired:false}],activeUuid:'demo',maxAccounts:3}
- const content={instanceExists:true,backups:[],addons:['Jade','Oculus','TerraFirmaCraft','GregTech','Just Enough Items','FerriteCore','Embeddium','AppleSkin','Curios','FTB Chunks'].map((name,i)=>({category:'mod',fileName:name.toLowerCase().replaceAll(' ','-')+'.jar',name,source:i<2?'user':'pack',sizeBytes:(i+1)*455822,enabled:i!==1}))}
+ const content={instanceExists:true,history:[{version:packs[0].version,date:new Date().toISOString(),added:['mods/demo-map.jar'],updated:['mods/demo-tools.jar'],removed:[]}],backups:[],addons:['Jade','Oculus','TerraFirmaCraft','GregTech','Just Enough Items','FerriteCore','Embeddium','AppleSkin','Curios','FTB Chunks'].map((name,i)=>({category:'mod',fileName:name.toLowerCase().replaceAll(' ','-')+'.jar',name,source:i<2?'user':'pack',sizeBytes:(i+1)*455822,enabled:i!==1}))}
  let previewHandler
  const showUpdate=()=>previewHandler?.({
   id:1,name:packs[0].name,from:'0.13.20',to:packs[0].version,createdAt:'2026-12-18',
@@ -28,8 +28,17 @@ function preview(items){
   replaced:['mods/jei.jar','mods/jade.jar','mods/gregtech.jar','shaderpacks/Example.zip'],
   removed:['mods/legacy.jar'],backups:['mods/jade.jar'],kept:[]
  })
- const api={playStats:()=>[12600,35400,12],transfer:()=>true,libraryStatus:()=>cfg.installDir,confirmUpdate:()=>{previewHandler?.(null);return true},getAppInfo:()=>({version:'0.6.2',platform:'win32',arch:'x64',totalMemoryMb:16384}),getSettings:()=>cfg,updateSettings:patch=>Object.assign(cfg,patch),
- getSystemTheme:()=>'dark',getLogs:()=>[],getLauncherUpdateState:()=>({phase:'up-to-date',currentVersion:'0.6.2'}),
+ const appearance=()=>{
+  const canvas=document.createElement('canvas')
+  canvas.width=64;canvas.height=64
+  const ctx=canvas.getContext('2d')
+  for(const [color,x,y,w,h] of [['#c99370',0,0,32,16],['#312936',0,0,32,10],['#14223d',9,11,2,1],['#14223d',13,11,2,1],['#225261',0,16,16,16],['#225261',16,48,16,16],['#219878',16,16,40,16],['#219878',32,48,16,16]]){
+   ctx.fillStyle=color;ctx.fillRect(x,y,w,h)
+  }
+  return {skin:canvas.toDataURL(),cape:null,slim:false}
+ }
+ const api={appearance,playStats:()=>[12600,35400,12],transfer:()=>true,libraryStatus:()=>cfg.installDir,confirmUpdate:()=>{previewHandler?.(null);return true},getAppInfo:()=>({version:'0.8.0',platform:'win32',arch:'x64',totalMemoryMb:16384}),getSettings:()=>cfg,updateSettings:patch=>Object.assign(cfg,patch),
+ getSystemTheme:()=>'dark',getLogs:()=>[],getLauncherUpdateState:()=>({phase:'up-to-date',currentVersion:'0.8.0'}),
  authValidateOrRefresh:()=>acct,getAuthConfig:()=>({siteUrl:'https://abiclub.of.by'}),getAuthState:()=>acct,
  getAuthEndpointStatus:()=>null,getSiteAnnouncement:()=>null,getActiveRoute:()=>null,getLastCrashReport:()=>null,
  loadCatalog:()=>({packs,errors:[],fromCache:false,catalogError:null}),loadNews:()=>({items:items.flatMap(i=>i.news),errors:[]}),pingServer:()=>({online:true,playersOnline:12,playersMax:50,latencyMs:38}),listJava:()=>[],listPackContent:()=>content,

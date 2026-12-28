@@ -1,8 +1,10 @@
 pub mod archive;
 mod addon_meta;
+mod config_policy;
 mod crash_bundle;
 pub mod auth_config;
 pub mod catalog_service;
+mod distribution;
 pub mod commands;
 pub mod crash_report;
 pub mod diagnostics;
@@ -19,6 +21,11 @@ mod transfer;
 mod update_preview;
 pub mod launcher_service;
 pub mod launcher_updater;
+mod recovery;
+mod workshop;
+mod vault;
+mod appearance;
+mod crash_feedback;
 pub mod log;
 pub mod mc_version;
 pub mod minecraft_installer;
@@ -212,6 +219,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            distribution::distribution_settings,
+            commands::workshop,
+            commands::vault,
             commands::settings_get,
             commands::settings_update,
             commands::dialog_pick_directory,
@@ -227,6 +237,7 @@ pub fn run() {
             commands::profiles_delete,
             commands::profiles_select,
             commands::auth_get_config,
+            commands::auth_appearance,
             commands::auth_get_state,
             commands::auth_get_session,
             commands::auth_get_endpoint_status,
@@ -251,6 +262,7 @@ pub fn run() {
             commands::pack_latest_crash_report,
             commands::get_last_crash_report,
             commands::pack_export_crash_bundle,
+            crash_feedback::crash_feedback,
             commands::repair_pack,
             commands::get_active_route,
             commands::get_site_announcement,
@@ -259,6 +271,7 @@ pub fn run() {
             commands::pack_delete_addon,
             commands::pack_import_addon,
             commands::pack_import_addon_paths,
+            commands::pack_snapshot,
             commands::pack_restore_backup,
             commands::pack_delete_backup,
             commands::play_stats,

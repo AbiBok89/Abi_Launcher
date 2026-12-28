@@ -1,5 +1,5 @@
 import { jobNames, type Job, type QueueItem } from '../utils/jobs'
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ArrowUpCircle,
   CheckCircle2,
@@ -32,6 +32,9 @@ interface DownloadsDrawerProps {
   progressByPack: Record<string, ProgressEvent>
   completedTasks: CompletedTaskItem[]
   queued: QueueItem[]
+  promote: (id:number)=>void
+  schedule: Record<string,string>
+  setTime: (packKey:string,time:string)=>void
   removeQueued: (id: number) => void
   paused: Record<string, boolean>
   limitKib: number
@@ -50,7 +53,7 @@ export function DownloadsDrawer({
   packs,
   progressByPack,
   completedTasks,
-  queued, removeQueued, paused, limitKib, changeLimit, onPause, onRetry,
+  queued, promote, schedule, setTime, removeQueued, paused, limitKib, changeLimit, onPause, onRetry,
   onCancelOp,
   onTriggerUpdate,
   onSelectPack,
@@ -73,6 +76,15 @@ export function DownloadsDrawer({
   const totalBytesDone = activeOps.reduce((sum, op) => sum + (op.bytesTotal > 0 ? op.bytesDone : 0), 0)
   const totalBytes = activeOps.reduce((sum, op) => sum + (op.bytesTotal > 0 ? op.bytesTotal : 0), 0)
   const totalSpeed = activeOps.reduce((sum, op) => sum + Math.max(0, op.speed || 0), 0)
+  const latest=useRef(totalSpeed)
+  latest.current=totalSpeed
+  const [history,setHistory]=useState<number[]>([])
+  useEffect(()=>{
+    const timer=setInterval(()=>setHistory(s=>[...s.slice(-59),latest.current]),1000)
+    return ()=>clearInterval(timer)
+  },[])
+  const [key,setKey]=useState('')
+  const [time,setLocalTime]=useState('20:00')
   const overallPercent =
     totalBytes > 0 ? Math.min(100, Math.round((totalBytesDone / totalBytes) * 100)) : null
   const overallEta =
@@ -132,11 +144,28 @@ export function DownloadsDrawer({
                     <option key={rate} value={rate}>{rate === 512 ? '512 КБ/с' : rate / 1024 + ' МБ/с'}</option>)}
                 </select>
               </label>
+              {(totalSpeed>0||history.some(Boolean))&&<div className="text-xs text-emerald-500">
+                <div className="flex justify-between"><span>Последняя минута</span><strong>{formatSpeed(totalSpeed)}</strong></div>
+                <svg viewBox="0 0 300 44" className="mt-1 w-full rounded-lg bg-emerald-500/5" aria-label="График скорости загрузок">
+                  <polyline stroke="currentColor" fill="none" strokeWidth="2" points={history.map((v,i)=>((60-history.length+i)*5)+','+(42-39*v/Math.max(1,...history))).join(' ')}/>
+                </svg>
+              </div>}
+              <details className="text-xs text-slate-600 dark:text-slate-300">
+                <summary className="cursor-pointer">Расписание обновлений · {Object.keys(schedule).length}</summary>
+                <p className="my-2">Каждый день по местному времени, пока лаунчер открыт. Пропущенная проверка начнётся после входа. Применение изменений требует подтверждения.</p>
+                {Object.entries(schedule).map(([k,t])=><div key={k} className="flex items-center justify-between gap-2 py-1"><span>{packs.find(p=>p.key===k)?.name??k} · {t}</span><button onClick={()=>setTime(k,'')} className="text-rose-400">Убрать</button></div>)}
+                <div className="mt-2 flex gap-2">
+                  <select className="min-w-0 flex-1 rounded bg-slate-100 p-2 dark:bg-slate-800" value={key} onChange={e=>setKey(e.target.value)} aria-label="Сборка для обновления"><option value="">Выберите сборку</option>{packs.filter(p=>p.installedVersion).map(p=><option key={p.key} value={p.key}>{p.name}</option>)}</select>
+                  <input aria-label="Время обновления" type="time" value={time} onChange={e=>setLocalTime(e.target.value)} className="rounded bg-slate-100 p-1 dark:bg-slate-800"/>
+                  <button disabled={!key||!time} className="text-emerald-500 disabled:opacity-40" onClick={()=>setTime(key,time)}>Сохранить</button>
+                </div>
+              </details>
               {queued.length > 0 && <section aria-label="Очередь" className="space-y-2 text-xs dark:text-slate-200">
                 <h4 className="font-semibold">В очереди · {queued.length}</h4>
                 {queued.map((item, index) => <div key={item.id} className="flex items-center gap-3 rounded-lg border border-slate-500/20 p-3">
                   <span className="text-emerald-500">{index+1}</span>
                   <span className="min-w-0 flex-1 truncate">{packs.find(p=>p.key===item.packKey)?.name ?? item.packKey} · {jobNames[item.kind]}</span>
+                  {index>0&&<button className="text-emerald-500" onClick={()=>promote(item.id)}>В начало</button>}
                   <button className="text-rose-400" onClick={()=>removeQueued(item.id)}>Убрать</button>
                 </div>)}
               </section>}

@@ -25,6 +25,8 @@ pub struct Preview {
     pub removed: Vec<String>,
     pub backups: Vec<String>,
     pub kept: Vec<String>,
+    pub required_configs: Vec<String>,
+    pub extra_mods: usize,
 }
 
 type Emitter = Box<dyn Fn(Option<Preview>) -> bool + Send + Sync>;
@@ -171,7 +173,19 @@ impl Request<'_> {
             removed: changes.removed.to_vec(),
             backups: changes.backups.to_vec(),
             kept: changes.kept,
+            required_configs: changes.files.iter().filter(|f| f.required && (f.path.starts_with("config/") || f.path.starts_with("defaultconfigs/"))).map(|f|f.path.clone()).collect(),
+            extra_mods: 0,
         };
+        let mods = changes.instance.join("mods");
+        if mods.is_dir() {
+            assert_real_inside(changes.instance, &mods.join("file")).await?;
+            let managed: std::collections::HashSet<_> = state.managed.keys().map(|k|k.to_ascii_lowercase()).collect();
+            let mut list=tokio::fs::read_dir(mods).await?;
+            while let Some(entry)=list.next_entry().await? {
+                let key=format!("mods/{}",entry.file_name().to_string_lossy()).to_ascii_lowercase();
+                if key.ends_with(".jar") && !managed.contains(&key) {preview.extra_mods+=1;}
+            }
+        }
         let mut snapshot = Snapshot {
             version: state.version,
             targets: Vec::new(),

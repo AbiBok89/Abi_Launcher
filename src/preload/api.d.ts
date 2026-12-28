@@ -55,6 +55,7 @@ export interface AbiApi {
   selectProfile(id: string): Promise<Result<ProfilesState>>
 
   getAuthConfig(): Promise<Result<AuthConfig>>
+  appearance?(): Promise<Result<{skin:string;cape:string|null;slim:boolean}>>
   getAuthState(): Promise<Result<AuthState>>
   getAuthSession(): Promise<Result<AuthSession | null>>
   getAuthEndpointStatus(): Promise<Result<AuthEndpointStatus>>
@@ -77,7 +78,7 @@ export interface AbiApi {
   installPack(packKey: string, resolutions?: Record<string, ConflictChoice>): Promise<Result<PackView>>
   playPack(
     packKey: string,
-    options?: { resolutions?: Record<string, ConflictChoice>; joinServer?: boolean }
+    options?: { resolutions?: Record<string, ConflictChoice>; joinServer?: boolean; safeMode?: boolean }
   ): Promise<Result<PackView>>
   playStats?(): Promise<Result<[number,number,number]>>
   transfer?(control: {packKey?: string; paused?: boolean; limitKib?: number}): Promise<Result<boolean>>
@@ -108,6 +109,7 @@ export interface AbiApi {
     category: PackAddonCategory,
     paths: string[]
   ): Promise<Result<PackContentView>>
+  snapshotPack?(packKey: string): Promise<Result<PackContentView>>
   restorePackBackup(packKey: string, backupName: string): Promise<Result<BackupRestoreResult>>
   deletePackBackup(packKey: string, backupName: string): Promise<Result<PackContentView>>
   listJava(): Promise<Result<JavaInfoView[]>>

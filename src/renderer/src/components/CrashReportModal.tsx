@@ -18,6 +18,8 @@ import {
 import { AnimatePresence, motion } from 'motion/react'
 import type { CrashDiagnosisCategory, PackSubfolder, SmartCrashReport } from '@shared/types'
 import { formatDateTimeRu } from '../utils/format'
+import { CrashExtras } from './CrashExtras'
+import { CrashFeedback } from './CrashFeedback'
 
 interface CrashReportModalProps {
   report: SmartCrashReport | null
@@ -80,7 +82,7 @@ export function CrashReportModal({
   useEffect(() => {
     if (!report) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) onClose()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -187,10 +189,15 @@ export function CrashReportModal({
                 </div>
               </div>
 
+              <CrashExtras key={report.packKey + report.occurredAt} report={report}/>
               <div className="shortcuts">
                 {(report.diagnosisCategory==='oom'||report.diagnosisCategory==='java')&&<button className="thinBtn" onClick={()=>onResolve(report.packKey,'settings')}>Проверить Java и память</button>}
                 <button className="thinBtn" onClick={()=>onResolve(report.packKey,'files')}>Проверить файлы и моды</button>
                 <button className="thinBtn" onClick={()=>onResolve(report.packKey,'console')}>Открыть консоль</button>
+                <button type="button" className="thinBtn inline-flex items-center gap-1.5" onClick={() => void handleCopy()}>
+                  {copied ? <Check size={14} /> : <Copy size={14} />}
+                  {copied ? 'Скопировано' : 'Скопировать краш-репорт'}
+                </button>
               </div>
               {/* Crash File Path */}
               {report.crashFilePath && (
@@ -253,18 +260,7 @@ export function CrashReportModal({
                     <span>{exporting ? 'Сборка…' : 'Архив логов (.zip)'}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => void handleCopy()}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg transition-colors ${
-                    copied
-                      ? 'bg-emerald-600/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-emerald-600 hover:bg-emerald-700 dark:bg-emerald-500 dark:hover:bg-emerald-400 text-white dark:text-[#042117]'
-                  }`}
-                >
-                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copied ? 'Скопировано' : 'Скопировать краш-репорт'}</span>
-                </button>
+              <CrashFeedback key={report.packKey + report.occurredAt} report={report}/>
                 <button
                   type="button"
                   onClick={onClose}

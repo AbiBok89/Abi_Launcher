@@ -1,3 +1,7 @@
+import { Channels } from './Channels'
+import { Vault } from './Vault'
+import { InterfaceSettings } from './Activity'
+import { DeckSettings } from './Deck'
 import { useEffect, useState } from 'react'
 import {
   Check,
@@ -334,7 +338,7 @@ export function GlobalSettingsView({
   )
   const showMinecraft = matchesSection(
     'minecraft',
-    'память озу ram minecraft разрешение окна fullscreen полноэкранный папка сборок installdir jvm аргументы пресет aikar zgc стандартный'
+    'хранилище галерея миры снимки кеш очистка перенос резервные копии память озу ram minecraft разрешение окна fullscreen полноэкранный папка сборок installdir jvm аргументы пресет aikar zgc стандартный'
   )
   const showJava = matchesSection(
     'java',
@@ -480,7 +484,7 @@ export function GlobalSettingsView({
               Обновление AbiLauncher (GitHub Releases)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5">
-              v{updateState?.currentVersion ?? appInfo?.version ?? '0.6.2'} ·{' '}
+              v{updateState?.currentVersion ?? appInfo?.version ?? '0.8.0'} ·{' '}
               {updateState?.installMode === 'portable'
                 ? 'Portable (.exe)'
                 : updateState?.installMode === 'installer'
@@ -644,6 +648,8 @@ export function GlobalSettingsView({
         <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
           Внешний вид и поведение
         </h3>
+        <InterfaceSettings />
+        <DeckSettings />
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="space-y-2">
             <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -860,6 +866,7 @@ export function GlobalSettingsView({
       </section>
       )}
 
+      {showMinecraft&&<Vault packs={packs} settings={settings} java={javaList} onUpdate={onUpdateSettings}/>}
       {/* Memory, Resolution & Install Dir */}
       {showMinecraft && (
       <section className="space-y-5">
@@ -1240,6 +1247,7 @@ export function GlobalSettingsView({
       {/* Catalog & Custom Repos */}
       {showNetwork && (
       <section className="space-y-4">
+        <Channels />
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
             Источники сборок GitHub

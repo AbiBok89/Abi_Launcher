@@ -864,7 +864,7 @@ fn extract_installer_zip_contents(
         let mut entry = zip.by_index(i).map_err(|e| {
             LauncherError::new(ErrorCode::MinecraftInstall, "Ошибка чтения архива установщика", e.to_string())
         })?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name().map_err(crate::archive::zip_name_error)?.replace('\\', "/");
         if entry.is_dir() || name.contains("..") || name.starts_with('/') {
             continue;
         }

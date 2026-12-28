@@ -1,3 +1,4 @@
+import { Workshop } from './Workshop'
 import { addonWarnings, dependents } from '../utils/addons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
@@ -41,6 +42,7 @@ interface PackContentManagerProps {
   lastRepairResult: PackRepairSummary | null
   onCheckPack: () => Promise<void>
   onRepairPack: () => Promise<void>
+  onSafePlay: () => void
   onOpenFolder: (subfolder?: PackSubfolder) => void
   onToast: (message: string, tone?: 'info' | 'ok' | 'warn') => void
 }
@@ -82,6 +84,7 @@ export function PackContentManager({
   lastRepairResult,
   onCheckPack,
   onRepairPack,
+  onSafePlay,
   onOpenFolder,
   onToast
 }: PackContentManagerProps) {
@@ -468,6 +471,7 @@ export function PackContentManager({
                   Отпустите {section === 'mod' ? 'файлы модов (.jar)' : 'архивы (.zip)'}, чтобы добавить их в «{CATEGORY_META[section].label}»
                 </div>
               )}
+              {section==='mod'&&content?.instanceExists&&pack.loader.type!=='vanilla'&&<Workshop key={pack.key} items={content.addons} pack={pack} refresh={loadContent} blocked={isBusy||!!busyFile||loading}/>}
               {section === 'mod' && pack.server && (
                 <div className="px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-[#0e1521] flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400">
                   <Info className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
@@ -849,6 +853,34 @@ export function PackContentManager({
                   </button>
                 </div>
 
+                <div className="space-y-2 text-xs">
+                  <div className="flex flex-wrap gap-2">
+                    <button className="rounded-lg px-3 py-2 bg-emerald-500 text-slate-950 font-semibold disabled:opacity-50"
+                      disabled={!window.abi.snapshotPack || !!busyBackup || isBusy || isRepairing || pack.status==='running'}
+                      onClick={async () => {
+                        setBusyBackup('snapshot')
+                        try {
+                          const r=await window.abi.snapshotPack!(pack.key)
+                          if(r.ok){setContent(r.value);onToast('Миры и настройки сохранены','ok')}
+                          else onToast(r.error.message,'warn')
+                        } finally {setBusyBackup(null)}
+                      }}>{busyBackup==='snapshot'?'Копирование…':'Сохранить миры и настройки'}</button>
+                    <button className="rounded-lg border border-emerald-600 px-3 py-2 disabled:opacity-50"
+                      disabled={!!busyBackup || isBusy || isRepairing || pack.status!=='ready'} onClick={onSafePlay}>
+                      Запустить без своих модов
+                    </button>
+                  </div>
+                  <p className="text-slate-500 dark:text-slate-400">Копия включает миры, config, options.txt и servers.dat. При восстановлении файлы с совпадающими именами заменяются. Дополнительные моды отключаются только для одного запуска и вернутся после выхода из игры.</p>
+                </div>
+                {!!content?.history?.length && <details className="rounded-lg border border-slate-500/25 p-3 text-xs">
+                  <summary className="cursor-pointer font-semibold">История изменений модов · {content.history.length}</summary>
+                  {content.history.map(entry=><details key={entry.date+entry.version} className="mt-3">
+                    <summary className="cursor-pointer">{entry.version} · {new Date(entry.date).toLocaleString('ru-RU')} · +{entry.added.length} / ~{entry.updated.length} / −{entry.removed.length}</summary>
+                    {([['Добавлены',entry.added],['Обновлены',entry.updated],['Удалены',entry.removed]] as const).map(([label,files])=>files.length>0&&<div key={label} className="mt-2">
+                      <strong>{label}</strong><ul className="max-h-40 overflow-auto break-all">{files.map(f=><li key={f}>{f.slice(5)}</li>)}</ul>
+                    </div>)}
+                  </details>)}
+                </details>}
                 {backups.length === 0 ? (
                   <div className="p-6 rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-center text-xs text-slate-500">
                     Резервных копий пока нет. Они создаются автоматически при замене изменённых

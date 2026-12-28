@@ -136,6 +136,7 @@ fn user_files_are_initial_only_even_in_legacy_managed_manifests() {
         "xaero/map.dat",
     ] {
         let file = ManifestFile {
+            policy: None,
             path: path.into(),
             size: 0,
             sha256: "0".repeat(64),
@@ -196,6 +197,7 @@ async fn update_preview_cancels_rejects_stale_files_and_reuses_verified_cache() 
         archives: vec![],
         files: ["mods/item.jar", "options.txt"]
             .map(|path| ManifestFile {
+                policy: None,
                 path: path.to_owned(),
                 size: 8,
                 sha256: format!("{:x}", Sha256::digest(b"verified")),
@@ -288,6 +290,7 @@ async fn mod_only_updates_preserve_local_settings_until_the_author_changes_them(
     let cancel = CancelToken::new();
     let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let make_file = |path: &str| ManifestFile {
+        policy: None,
         path: path.into(),
         size: 4,
         sha256: hash(b"base"),
@@ -322,6 +325,7 @@ async fn mod_only_updates_preserve_local_settings_until_the_author_changes_them(
                 mode: FileMode::Managed,
                 kept_by_user: None,
                 target_sha256: None,
+                merge_keys_sha256: None,
             },
         );
     }
@@ -556,4 +560,70 @@ async fn session_totals_use_actual_times_not_unattributed_legacy_time() {
     );
     assert_eq!(service.play_stats().await, [120, 300, 3]);
     assert_eq!(store.get("a").await.playtime_seconds, 600);
+}
+
+#[tokio::test]
+async fn merge_policy_preserves_unrelated_changes_but_repairs_author_keys() {
+    use crate::config_policy::Policy;
+    use crate::error::CancelToken;
+    use crate::pack_updater::{apply_pack_sync, plan_pack_repair, plan_pack_sync};
+    use crate::types::{FileMode, Loader, ManifestFile, ManifestFileSource, ManifestJson};
+    use sha2::{Digest, Sha256};
+
+    let tmp = Sandbox::new("merge-projection");
+    let root = &tmp.0;
+    let cancel = CancelToken::new();
+    let client = crate::http::build_http_client();
+    let log = crate::log::AppLogger::new();
+    let rel = "config/demo.json";
+    let target = root.join(rel);
+    let incoming = br#"{"ui":{"scale":2,"lang":"en"}}"#;
+    let cached = root.join(".abilauncher/staging/1/files").join(rel);
+    let stage = || {
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, incoming).unwrap();
+    };
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(&target, r#"{"ui":{"scale":1,"lang":"ru"}}"#).unwrap();
+    stage();
+    let mut manifest = ManifestJson {
+        schema_version: 1, pack_id: "demo".into(), version: "1".into(),
+        created_at: None, minecraft: "1.20.1".into(), loader: Loader::Forge {version:"47".into()},
+        java: None, archives: vec![], files: vec![ManifestFile {
+            path: rel.into(), size: incoming.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(incoming)),
+            mode: FileMode::Managed, required: true,
+            policy: Some(Policy {mode: "merge".into(), keys: vec!["ui.scale".into()]}),
+            source: ManifestFileSource::Url { url: "https://example.invalid/config".into() },
+        }],
+    };
+    let plan = plan_pack_sync(root,&manifest,true,&cancel,|_|{}).await.unwrap();
+    assert_eq!(plan.to_download.len(),1);
+    apply_pack_sync(&client,&log,root,&manifest,plan,&Default::default(),None,&cancel,|_|{}).await.unwrap();
+    let data = || serde_json::from_slice::<serde_json::Value>(&fs::read(&target).unwrap()).unwrap();
+    assert_eq!(data()["ui"],serde_json::json!({"scale":2,"lang":"ru"}));
+
+    let user_edit = r#"{"ui":{"scale":2,"lang":"be"},"music":false}"#;
+    fs::write(&target,user_edit).unwrap();
+    for verify in [false,true] {
+        let plan = plan_pack_sync(root,&manifest,verify,&cancel,|_|{}).await.unwrap();
+        assert!(plan.to_download.is_empty(),"unrelated preferences triggered a download");
+        assert!(plan.conflicts.is_empty());
+    }
+    let repair=plan_pack_repair(root,&manifest,&cancel,|_|{}).await.unwrap();
+    assert!(repair.to_download.is_empty(),"repair reloaded an unchanged author setting");
+    apply_pack_sync(&client,&log,root,&manifest,repair,&Default::default(),None,&cancel,|_|{}).await.unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(),user_edit);
+
+    fs::write(&target, r#"{"ui":{"scale":3,"lang":"be"},"music":false}"#).unwrap();
+    let plan=plan_pack_sync(root,&manifest,true,&cancel,|_|{}).await.unwrap();
+    assert_eq!(plan.to_download.len(),1);
+    let repair=plan_pack_repair(root,&manifest,&cancel,|_|{}).await.unwrap();
+    assert_eq!(repair.to_download.len(),1);
+    stage();
+    apply_pack_sync(&client,&log,root,&manifest,repair,&Default::default(),None,&cancel,|_|{}).await.unwrap();
+    assert_eq!(data(),serde_json::json!({"ui":{"scale":2,"lang":"be"},"music":false}));
+    manifest.files[0].policy.as_mut().unwrap().keys.push("ui.lang".into());
+    let plan=plan_pack_sync(root,&manifest,true,&cancel,|_|{}).await.unwrap();
+    assert_eq!(plan.to_download.len(),1,"a new author policy must be applied");
 }

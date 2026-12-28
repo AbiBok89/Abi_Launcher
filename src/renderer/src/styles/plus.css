@@ -131,3 +131,22 @@
 .shelf-row-actions button:hover,.shelf-row-actions button[aria-pressed=true]{color:var(--brand);background:var(--active)}
 .shelf-row .shelf-menu{top:52px;right:12px}
 @media(max-width:780px){.shelf-row-meta{display:none}}
+
+.abi-keys {position:fixed;z-index:10000;bottom:8px;left:50%;transform:translateX(-50%);width:min(96vw,700px);background:#101820;border:1px solid #33594d;box-shadow:0 10px 60px #0009;border-radius:16px;padding:8px;color:#effaf7}
+.abi-keys div {display:flex;justify-content:center;gap:5px;margin:5px}
+.abi-keys button {height:clamp(32px,5.6vh,46px);flex:1;background:#21323b;border-radius:7px}
+.abi-keys button:is(:hover,:focus,[aria-pressed=true]) {background:#35dfb0;color:#061710}
+.abi-keys button:focus, .plus-app :focus-visible {outline:2px solid #32d8a6;outline-offset:2px}
+@media (max-width:1280px) and (max-height:800px){.plus-app .game-actions button{min-height:44px}.plus-app .pack-rail nav button{min-height:48px}}
+
+.plus-app.is-compact .game-cover { min-height:178px;padding:17px 24px }
+.plus-app.is-compact .game-cover.compact { min-height:82px;padding:12px 24px }
+.plus-app.is-compact .game-body h1 { font-size:29px;margin:6px 0 }
+.plus-app.is-compact .game-body p { display:none }
+.plus-app.is-compact .game-actions { margin-top:12px }
+.plus-app.is-compact .pack-rail>nav>button { padding-block:5px }
+.plus-app.is-compact .pack-rail { width:210px }
+.plus-app[data-art=soft] .game-cover .art { filter:blur(12px); transform:scale(1.09) }
+.plus-app:is([data-art=green],[data-art=night]) .game-cover .art { display:none }
+.plus-app[data-art=green] .game-cover { background:radial-gradient(ellipse at 75% 10%,#057e69,#09282d 76%) }
+.plus-app[data-art=night] .game-cover { background:radial-gradient(ellipse at 75% 10%,#313f65,#151a24 76%) }

@@ -10,6 +10,14 @@ use std::path::{Path, PathBuf};
 use tar::Archive;
 use zip::ZipArchive;
 
+pub(crate) fn zip_name_error(error: zip::result::ZipError) -> LauncherError {
+    LauncherError::new(
+        ErrorCode::Integrity,
+        "Некорректное имя файла в ZIP",
+        error.to_string(),
+    )
+}
+
 #[derive(Clone)]
 pub struct ZipExtractSpec {
     pub target_abs_path: PathBuf,
@@ -102,7 +110,7 @@ where
                     format!("Ошибка чтения ZIP: {e}."),
                 )
             })?;
-            let raw_name = entry.name().to_string();
+            let raw_name = entry.name().map_err(zip_name_error)?.into_owned();
             if is_zip_symlink(entry.unix_mode()) {
                 return Err(LauncherError::new(
                     ErrorCode::ManifestInvalid,
@@ -289,7 +297,7 @@ pub async fn extract_archive_safe(
                     let mut entry = zip.by_index(i).map_err(|e| {
                         LauncherError::new(ErrorCode::Integrity, "Ошибка чтения ZIP", e.to_string())
                     })?;
-                    let raw = entry.name().to_string();
+                    let raw = entry.name().map_err(zip_name_error)?.into_owned();
                     if is_zip_symlink(entry.unix_mode()) {
                         return Err(LauncherError::new(
                             ErrorCode::ManifestInvalid,

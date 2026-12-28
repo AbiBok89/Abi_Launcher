@@ -15,21 +15,17 @@
 
 ## Архитектура и технологии
 
-- **Оболочка**: Electron (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, строгий CSP в продакшене и валидация каждого IPC-вызова через Zod).
-- **Интерфейс**: React 19 + TypeScript (без прямого доступа к Node.js или сети из renderer).
-- **Ядро установки и запуска Minecraft**: `@xmcl/core` + `@xmcl/installer` (поддержка Vanilla, Fabric, Forge, NeoForge, диагностика установки и управление процессами).
-- **Архивы и валидация**: `yauzl` / `yazl` / `tar` (с проверкой путей и запретом Zip Slip / симлинков), `zod`.
+Оболочка и игровое ядро работают на Tauri 2 и Rust. Интерфейс использует React, TypeScript и Vite. Вызовы Rust проходят через `abiBridge.ts`.
 
 ### Структура каталогов
 
 ```text
+src-tauri/src/ # Установка игры и Java, запуск, обновления, диагностика
 src/
-  shared/     # Чистые схемы Zod, валидация относительных путей, общие IPC-типы
-  core/       # Независимая от Electron логика: каталог, HTTP/докачка, архивы,
-              # сверка/обновление сборок, Java, установка MC/загрузчиков, запуск,
-              # TCP-пинг серверов, диагностика, хранилище настроек/профилей
-  preload/    # Ограниченный contextBridge API (window.abi)
-  main/       # Окно Electron, безопасность, системная тема, IPC-обработчики
+  shared/     # Общие типы и схемы
+  core/       # Код для регрессионных тестов и утилит публикации
+  preload/    # Контракт api.d.ts для интерфейса и старый код Electron
+  main/       # Архивный код Electron, в сборке Tauri не участвует
   renderer/   # React UI (6 экранов на русском языке)
 tools/
   publish/    # CLI-утилита build-manifest.ts для подготовки релизов сборок
@@ -41,11 +37,11 @@ tests/        # Автотесты Vitest
 
 ## Локальный запуск и разработка
 
-Требуется Node.js 22+ (рекомендуется LTS) и npm.
+Требуются Node.js 22+, npm, Rust stable и системные зависимости Tauri. На Windows используйте консоль разработчика Visual Studio x64.
 
 ```bash
 # Установка зависимостей
-npm install
+npm ci
 
 # Запуск в режиме разработки
 npm run dev
@@ -56,7 +52,8 @@ npm run typecheck
 # Запуск автотестов
 npm test
 
-# Сборка production-бандла (main + preload + renderer)
+# Тесты игрового ядра и сборка интерфейса
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 npm run build
 ```
 

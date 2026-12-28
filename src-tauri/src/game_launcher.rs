@@ -303,7 +303,7 @@ pub async fn check_and_extract_natives(
                 if entry.is_dir() {
                     continue;
                 }
-                let name = entry.name().replace('\\', "/");
+                let name = entry.name().map_err(crate::archive::zip_name_error)?.replace('\\', "/");
                 if name.contains("..")
                     || name.starts_with('/')
                     || name.starts_with("META-INF/")

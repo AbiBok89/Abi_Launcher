@@ -686,6 +686,13 @@ pub async fn pack_import_addon_paths(
 }
 
 #[tauri::command]
+pub async fn pack_snapshot(window: WebviewWindow, state: State<'_, AppContext>, pack_key: String)
+    -> Result<ResultDto<PackContentView>, ()> {
+    if let Err(e) = assert_main_window(&window) {return Ok(ResultDto::from_result(Err(e)))}
+    Ok(ResultDto::from_result(state.service.snapshot_pack(&pack_key).await))
+}
+
+#[tauri::command]
 pub async fn pack_restore_backup(
     window: WebviewWindow,
     state: State<'_, AppContext>,
@@ -986,6 +993,14 @@ pub async fn auth_get_config(
 }
 
 #[tauri::command]
+pub async fn auth_appearance(window: WebviewWindow, state: State<'_, AppContext>)
+    -> Result<ResultDto<crate::appearance::Appearance>, ()> {
+    if let Err(e) = assert_main_window(&window) {return Ok(ResultDto::from_result(Err(e)))}
+    let session=state.service.get_auth_session().await;
+    Ok(ResultDto::from_result(crate::appearance::load(session.map(|s|s.uuid).unwrap_or_default()).await))
+}
+
+#[tauri::command]
 pub async fn auth_get_state(
     window: WebviewWindow,
     state: State<'_, AppContext>,
@@ -1111,4 +1126,18 @@ pub async fn auth_open_site_page(
         .open_url(target, None::<&str>)
         .map_err(|e| LauncherError::new(ErrorCode::Unknown, "Не удалось открыть сайт", e.to_string()));
     Ok(ResultDto::from_result(res))
+}
+
+#[tauri::command]
+pub async fn workshop(window: WebviewWindow,state:State<'_,AppContext>,pack_key:String,action:String,data:serde_json::Value)
+ -> Result<serde_json::Value,String>{
+    assert_main_window(&window).map_err(|e|e.to_string())?;
+    crate::workshop::run(&state.service,&pack_key,&action,data).await.map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+pub async fn vault(window: WebviewWindow,state:State<'_,AppContext>,pack_key:String,action:String,data:serde_json::Value)
+ -> Result<serde_json::Value,String>{
+    assert_main_window(&window).map_err(|e|e.to_string())?;
+    crate::vault::run(&state.service,&pack_key,&action,data).await.map_err(|e|e.to_string())
 }

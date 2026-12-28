@@ -338,6 +338,7 @@ async fn pack_updater_plan_conflicts_and_extra_mods() {
             mode: FileMode::Managed,
             kept_by_user: None,
             target_sha256: None,
+            merge_keys_sha256: None,
         },
     );
     prev_managed.insert(
@@ -349,6 +350,7 @@ async fn pack_updater_plan_conflicts_and_extra_mods() {
             mode: FileMode::Managed,
             kept_by_user: None,
             target_sha256: None,
+            merge_keys_sha256: None,
         },
     );
     prev_managed.insert(
@@ -360,6 +362,7 @@ async fn pack_updater_plan_conflicts_and_extra_mods() {
             mode: FileMode::Initial,
             kept_by_user: None,
             target_sha256: None,
+            merge_keys_sha256: None,
         },
     );
 
@@ -390,6 +393,7 @@ async fn pack_updater_plan_conflicts_and_extra_mods() {
         archives: Vec::new(),
         files: vec![
             ManifestFile {
+                policy: None,
                 path: "mods/req.jar".to_string(),
                 size: mod_orig.len() as u64,
                 sha256: sha256_hex(mod_orig),
@@ -401,6 +405,7 @@ async fn pack_updater_plan_conflicts_and_extra_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "mods/new.jar".to_string(),
                 size: 3,
                 sha256: sha256_hex(b"new"),
@@ -412,6 +417,7 @@ async fn pack_updater_plan_conflicts_and_extra_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "config/user.txt".to_string(),
                 size: cfg_v2.len() as u64,
                 sha256: sha256_hex(cfg_v2),
@@ -601,6 +607,7 @@ async fn preserves_map_voice_and_existing_servers_and_installs_missing_servers()
         archives: Vec::new(),
         files: vec![
             ManifestFile {
+                policy: None,
                 path: "config/voicechat/voicechat-client.properties".to_string(),
                 size: new_voice.len() as u64,
                 sha256: sha256_hex(new_voice),
@@ -611,6 +618,7 @@ async fn preserves_map_voice_and_existing_servers_and_installs_missing_servers()
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "config/xaero/minimap/config.txt".to_string(),
                 size: new_xaero.len() as u64,
                 sha256: sha256_hex(new_xaero),
@@ -621,6 +629,7 @@ async fn preserves_map_voice_and_existing_servers_and_installs_missing_servers()
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "servers.dat".to_string(),
                 size: new_servers.len() as u64,
                 sha256: sha256_hex(new_servers),
@@ -1218,6 +1227,7 @@ async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
         archives: Vec::new(),
         files: vec![
             ManifestFile {
+                policy: None,
                 path: "mods/good.jar".to_string(),
                 size: good_mod.len() as u64,
                 sha256: sha256_hex(good_mod),
@@ -1228,6 +1238,7 @@ async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "mods/corrupted.jar".to_string(),
                 size: bad_mod_expected.len() as u64,
                 sha256: sha256_hex(bad_mod_expected),
@@ -1238,6 +1249,7 @@ async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "mods/missing.jar".to_string(),
                 size: 7,
                 sha256: sha256_hex(b"missing"),
@@ -1248,6 +1260,7 @@ async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "options.txt".to_string(),
                 size: 3,
                 sha256: sha256_hex(b"def"),
@@ -1258,6 +1271,7 @@ async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "servers.dat".to_string(),
                 size: 3,
                 sha256: sha256_hex(b"srv"),
@@ -1268,6 +1282,7 @@ async fn repair_pack_protects_user_files_and_detects_corrupted_mods() {
                 },
             },
             ManifestFile {
+                policy: None,
                 path: "config/user.toml".to_string(),
                 size: 10,
                 sha256: sha256_hex(b"user=false"),
@@ -1424,4 +1439,45 @@ async fn upgrade_keeps_library_and_respects_rollback_preference() {
     assert!(crate::storage::SettingsStore::new(profile).load().await.is_err());
     assert_eq!(std::fs::read_to_string(&source).unwrap(),"{");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn zip_manifest_unicode_and_integrity() {
+    use crate::archive::{extract_zip_entries, ZipExtractSpec};
+    use std::{fs, io::Write};
+    let root = std::env::temp_dir().join(format!(
+        "abi-zip-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()
+    ));
+    fs::create_dir(&root).unwrap();
+    let archive = root.join("pack.zip");
+    let name = "config/Пример настроек.toml";
+    let target = root.join(name);
+    let bytes = b"enabled = true";
+    let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+    writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+    writer.write_all(bytes).unwrap();
+    drop(writer.finish().unwrap());
+
+    for valid in [false, true] {
+        let spec = ZipExtractSpec {
+            target_abs_path: target.clone(),
+            expected_size: bytes.len() as u64,
+            expected_sha256: if valid { sha256_hex(bytes) } else { "0".repeat(64) },
+        };
+        let result = extract_zip_entries(
+            &archive, HashMap::from([(name.to_owned(), spec)]), &root,
+            &CancelToken::new(), |_, _| {},
+        ).await;
+        if valid {
+            result.unwrap();
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+        } else {
+            assert_eq!(result.unwrap_err().code, crate::error::ErrorCode::Integrity);
+            assert!(!target.exists());
+        }
+    }
+    fs::remove_file(&target).unwrap();
+    fs::remove_file(archive).unwrap();
+    fs::remove_dir(root.join("config")).unwrap();
+    fs::remove_dir(root).unwrap();
 }

@@ -314,6 +314,14 @@ impl LauncherUpdater {
         F: Fn() -> bool,
     {
         let st = self.check_for_updates().await;
+        if let Some(hash) = st.asset.as_ref().and_then(|a| a.sha256.as_deref()) {
+            if self.user_data_dir.join("updates").join(format!("failed-{hash}")).is_file() {
+                return self.update_state(|s| {
+                    s.phase = LauncherUpdatePhase::Error;
+                    s.error = Some("Предыдущая попытка обновления не удалась. Автоповтор отключён для этого файла. Проверьте свободное место и журнал защиты.".into());
+                });
+            }
+        }
         if st.phase == LauncherUpdatePhase::Available && st.can_auto_install && st.asset.is_some() {
             let _ = self.download_update().await;
         }
@@ -478,6 +486,15 @@ impl LauncherUpdater {
             });
         }
 
+        if let Some(a)=asset.as_ref(){
+            if !crate::distribution::check_update(&parsed.tag_name,&a.name,a.sha256.as_deref().unwrap_or_default(),parsed.body.as_deref().unwrap_or_default()){
+                return self.update_state(|s|{
+                    s.phase=LauncherUpdatePhase::Error;
+                    s.asset=None; s.downloaded_path=None;
+                    s.error=Some("Подпись обновления не прошла проверку".into());
+                })
+            }
+        }
         let mut downloaded_path = None;
         if let Some(ref a) = asset {
             if let Ok(cand) = self.target_download_path(&latest_ver, &a.name) {
@@ -583,7 +600,9 @@ impl LauncherUpdater {
         let mut speed = 0u64;
 
         let urls = [asset.url.clone()];
-        let res = download_verified(
+        let res = async {
+            crate::fsutil::assert_free_space(&self.user_data_dir, asset.size).await?;
+            download_verified(
             &self.http,
             &self.log,
             DownloadSpec {
@@ -620,7 +639,8 @@ impl LauncherUpdater {
                 }
             },
         )
-        .await;
+        .await
+        }.await;
 
         *self.active_cancel.lock().unwrap() = None;
 
@@ -685,6 +705,9 @@ impl LauncherUpdater {
             ));
         }
 
+        if let Some(dir) = self.current_exe.as_ref().and_then(|p|p.parent()) {
+            crate::fsutil::assert_free_space(dir, asset.size.saturating_mul(2)).await?;
+        }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             return Err(LauncherError::new(
@@ -717,24 +740,7 @@ impl LauncherUpdater {
                     let updates_root = self.user_data_dir.join("updates");
                     ensure_dir(&updates_root).await?;
                     let script_path = updates_root.join("apply-appimage-update.sh");
-                    let script = [
-                        "#!/bin/sh",
-                        "WAIT_PID=\"$1\"",
-                        "SRC=\"$2\"",
-                        "DST=\"$3\"",
-                        "i=0",
-                        "while [ \"$i\" -lt 80 ]; do",
-                        "  kill -0 \"$WAIT_PID\" 2>/dev/null || break",
-                        "  sleep 0.3",
-                        "  i=$((i + 1))",
-                        "done",
-                        "sleep 0.4",
-                        "chmod +x \"$SRC\"",
-                        "mv -f \"$SRC\" \"$DST\"",
-                        "chmod +x \"$DST\"",
-                        "nohup \"$DST\" >/dev/null 2>&1 &",
-                    ]
-                    .join("\n");
+                    let script = include_str!("appimage.sh");
                     tokio::fs::write(&script_path, script.as_bytes()).await?;
 
                     if let Ok(meta) = tokio::fs::metadata(&script_path).await {
@@ -748,6 +754,7 @@ impl LauncherUpdater {
                         .arg(std::process::id().to_string())
                         .arg(&file)
                         .arg(target_appimage)
+                        .arg(asset.sha256.as_deref().unwrap_or_default())
                         .spawn()
                         .map_err(|e| {
                             LauncherError::new(
@@ -787,39 +794,7 @@ impl LauncherUpdater {
                     let updates_root = self.user_data_dir.join("updates");
                     ensure_dir(&updates_root).await?;
                     let script_path = updates_root.join("apply-portable-update.ps1");
-                    let script = [
-                        "param(",
-                        "  [Parameter(Mandatory=$true)][int]$WaitPid,",
-                        "  [Parameter(Mandatory=$true)][string]$SourceFile,",
-                        "  [Parameter(Mandatory=$true)][string]$TargetFile",
-                        ")",
-                        "$deadline = (Get-Date).AddSeconds(25)",
-                        "while ((Get-Date) -lt $deadline) {",
-                        "  if (-not (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }",
-                        "  Start-Sleep -Milliseconds 300",
-                        "}",
-                        "Start-Sleep -Milliseconds 400",
-                        "$backup = \"$TargetFile.bak\"",
-                        "for ($i = 0; $i -lt 20; $i++) {",
-                        "  try {",
-                        "    if (Test-Path -LiteralPath $TargetFile) {",
-                        "      Move-Item -LiteralPath $TargetFile -Destination $backup -Force",
-                        "    }",
-                        "    Move-Item -LiteralPath $SourceFile -Destination $TargetFile -Force",
-                        "    if (Test-Path -LiteralPath $backup) {",
-                        "      Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue",
-                        "    }",
-                        "    Start-Process -FilePath $TargetFile",
-                        "    exit 0",
-                        "  } catch {",
-                        "    if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $TargetFile)) {",
-                        "      Move-Item -LiteralPath $backup -Destination $TargetFile -Force -ErrorAction SilentlyContinue",
-                        "    }",
-                        "    Start-Sleep -Milliseconds 500",
-                        "  }",
-                        "}",
-                    ]
-                    .join("\r\n");
+                    let script = include_str!("portable.ps1");
                     tokio::fs::write(&script_path, script.as_bytes()).await?;
 
                     std::process::Command::new("powershell.exe")
@@ -838,6 +813,8 @@ impl LauncherUpdater {
                         .arg(&file)
                         .arg("-TargetFile")
                         .arg(target_exe)
+                        .arg("-ExpectedHash")
+                        .arg(asset.sha256.as_deref().unwrap_or_default())
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn()
                         .map_err(|e| {

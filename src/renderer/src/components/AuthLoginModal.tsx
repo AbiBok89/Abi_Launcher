@@ -32,6 +32,8 @@ export function AuthLoginModal({
   onSuccess,
   onOpenSitePage
 }: AuthLoginModalProps) {
+  const [route,setRoute]=useState('')
+  const [probing,setProbing]=useState(false)
   const [login, setLogin] = useState('')
   const [password, setPassword] = useState('')
   const [shown,setShown]=useState(false)
@@ -42,6 +44,7 @@ export function AuthLoginModal({
     setShown(false)
     if (!open) { setPassword(''); return }
     setLogin(initialLogin?.trim() || '')
+    setRoute('')
     setPassword('')
     setError(null)
   }, [open, initialLogin, mode])
@@ -143,7 +146,16 @@ export function AuthLoginModal({
               {error && (
                 <div className="p-3 rounded-xl border border-rose-500/40 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
                   <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
-                  <span>{error}</span>
+                  <div>{error}
+                    <button type="button" className="block mt-2 underline" disabled={probing || busy} onClick={async()=>{
+                      setProbing(true)
+                      try {
+                        const r=await window.abi.probeAuthEndpoint()
+                        setRoute(r.ok && !r.value.lastError ? 'Сервер доступен · '+r.value.activeSiteUrl : 'Проверьте подключение и доступность сайта. Пароль повторно не отправлялся.')
+                      } catch {setRoute('Не удалось проверить маршрут')} finally {setProbing(false)}
+                    }}>{probing?'Проверка…':'Проверить сервер входа'}</button>
+                    <p role="status">{route}</p>
+                  </div>
                 </div>
               )}
 

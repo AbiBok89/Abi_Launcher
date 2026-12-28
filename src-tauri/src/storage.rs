@@ -187,6 +187,10 @@ fn clamp_settings_limits(mut s: Settings) -> Settings {
         .default_memory_mb
         .map(|m| m.clamp(1024, total_mb));
     for ov in s.pack_overrides.values_mut() {
+        if let Some(size) = &mut ov.resolution {
+            size.width = size.width.clamp(320,7680);
+            size.height = size.height.clamp(240,4320);
+        }
         ov.memory_mb = ov.memory_mb.map(|m| m.clamp(1024, total_mb));
     }
     s

@@ -44,6 +44,7 @@ export interface Settings {
 }
 
 export interface PackOverride {
+  resolution?:Settings['resolution']|null
   memoryMb?: number | null
   javaPath?: string | null
   extraJvmArgs?: string | null
@@ -80,6 +81,8 @@ export type PackStatus =
   | 'running'
 
 export interface UpdatePreview {
+  requiredConfigs?:string[]
+  extraMods?:number
   id: number
   name: string
   from: string
@@ -287,6 +290,7 @@ export interface BackupRestoreResult {
 }
 
 export interface PackContentView {
+  history?: {version:string; date:string; added:string[]; updated:string[]; removed:string[]}[]
   addons: PackAddonItem[]
   backups: PackBackupItem[]
   instanceExists: boolean

@@ -72,6 +72,7 @@ if (typeof window !== 'undefined' && !window.abi) {
     selectProfile: (id) => call('profiles_select', { id }),
 
     getAuthConfig: () => call('auth_get_config'),
+    appearance: () => call('auth_appearance'),
     getAuthState: () => call('auth_get_state'),
     getAuthSession: () => call('auth_get_session'),
     getAuthEndpointStatus: () => call('auth_get_endpoint_status'),
@@ -114,6 +115,7 @@ if (typeof window !== 'undefined' && !window.abi) {
     importPackAddon: (packKey, category) => call('pack_import_addon', { packKey, category }),
     importPackAddonPaths: (packKey, category, paths) =>
       call('pack_import_addon_paths', { packKey, category, paths }),
+    snapshotPack: packKey => call('pack_snapshot', {packKey}),
     restorePackBackup: (packKey, backupName) =>
       call('pack_restore_backup', { packKey, backupName }),
     deletePackBackup: (packKey, backupName) =>

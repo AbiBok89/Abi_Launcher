@@ -105,6 +105,96 @@ pub fn effective_file_mode(file: &ManifestFile) -> FileMode {
     }
 }
 
+fn policy_digest(file:&ManifestFile)->String{
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    hash.update(&file.sha256);
+    hash.update(serde_json::to_vec(&file.policy).unwrap_or_default());
+    hex::encode(hash.finalize())
+}
+fn managed_config(file:&ManifestFile)->bool{
+    file.policy.as_ref().is_some_and(|p|matches!(p.mode.as_str(),"mandatory"|"merge")) && crate::config_policy::configurable(&file.path)
+}
+
+fn is_merge(file: &ManifestFile) -> bool {
+    managed_config(file) && file.policy.as_ref().is_some_and(|p| p.mode == "merge")
+}
+
+// Fingerprint only the values the author manages, without saving their contents in state.
+// A distinct encoding for TOML preserves native types (including dates and special floats).
+fn merge_key_digest(file: &ManifestFile, raw: &[u8]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let text = std::str::from_utf8(raw).ok()?;
+    let keys = &file.policy.as_ref()?.keys;
+    let bytes = if file.path.ends_with(".toml") {
+        let doc = text.parse::<toml::Table>().ok()?;
+        let mut selected = std::collections::BTreeMap::new();
+        for key in keys {
+            let mut parts = key.split('.');
+            let mut value = doc.get(parts.next()?)?;
+            for part in parts { value = value.as_table()?.get(part)?; }
+            selected.insert(key, value);
+        }
+        toml::to_string(&selected).ok()?.into_bytes()
+    } else {
+        let doc = crate::config_policy::normalized(&file.path, text)?;
+        let mut selected = std::collections::BTreeMap::new();
+        for key in keys {
+            let mut value = &doc;
+            if file.path.ends_with(".json") {
+                for part in key.split('.') { value = value.as_object()?.get(part)?; }
+            } else {
+                // YAML and properties use literal, flat keys, even when they contain dots.
+                value = doc.as_object()?.get(key)?;
+            }
+            selected.insert(key, value);
+        }
+        let mut canonical = serde_json::to_value(selected).ok()?;
+        canonical.sort_all_objects();
+        serde_json::to_vec(&canonical).ok()?
+    };
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+async fn checked_merge_keys(file: &ManifestFile, path: &Path, observed_sha: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    const MAX: u64 = 2 * 1024 * 1024;
+    let input = tokio::fs::File::open(path).await.ok()?;
+    if input.metadata().await.ok()?.len() > MAX { return None; }
+    let mut raw = Vec::new();
+    input.take(MAX + 1).read_to_end(&mut raw).await.ok()?;
+    if raw.len() as u64 > MAX || hex::encode(Sha256::digest(&raw)) != observed_sha { return None; }
+    merge_key_digest(file, &raw)
+}
+
+async fn keep_matching_merge(
+    file: &ManifestFile, abs: &Path, meta: &std::fs::Metadata, disk_sha: &str,
+    previous: Option<&ManagedFileRecord>,
+) -> Option<ManagedFileRecord> {
+    let old = previous?;
+    if old.mode != FileMode::Managed || old.target_sha256.as_deref() != Some(policy_digest(file).as_str()) {
+        return None;
+    }
+    let digest = if disk_sha == old.sha256 {
+        // Old launchers have no key fingerprint. We can safely initialize one when the
+        // full file still matches the successfully applied state.
+        match &old.merge_keys_sha256 {
+            Some(known) => Some(known.clone()),
+            None => checked_merge_keys(file, abs, disk_sha).await,
+        }
+    } else {
+        let known = old.merge_keys_sha256.as_deref()?;
+        let actual = checked_merge_keys(file, abs, disk_sha).await?;
+        if actual != known { return None; }
+        Some(actual)
+    };
+    Some(ManagedFileRecord {
+        sha256: disk_sha.to_owned(), size: meta.len(), mtime_ms: modified_ms(meta),
+        kept_by_user: Some(true), merge_keys_sha256: digest, ..old.clone()
+    })
+}
+
 // Only runtime settings, never mods, scripts or the defaultconfigs templates.
 // The caller passes a normalized path_key.
 fn is_runtime_config(key: &str) -> bool {
@@ -141,6 +231,8 @@ pub struct ManagedFileRecord {
     pub kept_by_user: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_keys_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +421,16 @@ where
 
                     if disk_sha == file.sha256 {
                         // Актуален
+                    } else if managed_config(file) {
+                        let previous = prev.filter(|_| previous_state.as_ref().is_some_and(|s| s.pack_id == manifest.pack_id));
+                        let kept = if is_merge(file) {
+                            keep_matching_merge(file, &abs, &meta, &disk_sha, previous).await
+                        } else { None };
+                        if let Some(record) = kept {
+                            kept_by_user.push((file.clone(), record));
+                        } else {
+                            to_download.push(file.clone());
+                        }
                     } else if let Some(p) = prev.filter(|r| r.mode == FileMode::Managed) {
                         // Compare the two published versions separately from the local file.
                         // Mods may rewrite settings on every launch. Keep the published hash
@@ -353,6 +455,7 @@ where
                                     mode: FileMode::Managed,
                                     kept_by_user: Some(true),
                                     target_sha256: Some(file.sha256.clone()),
+                                    merge_keys_sha256: None,
                                 },
                             ));
                         } else if (!kept || config) && old_target == Some(disk_sha.as_str()) {
@@ -400,7 +503,7 @@ where
             if manifest_keys.contains(&path_key(rel)) {
                 continue;
             }
-            if is_repair_protected_path(rel, rec.mode) {
+            if is_repair_protected_path(rel, rec.mode) || crate::config_policy::configurable(rel) {
                 continue;
             }
             let abs = safe_join(instance_dir, rel)?;
@@ -505,6 +608,17 @@ where
                     // Не ломаем пользовательскую папку/ссылку при мягком ремонте
                 } else if is_repair_protected_path(&file.path, file.mode) {
                     // Пользовательский файл уже есть на диске — не трогаем
+                } else if is_merge(file) {
+                    let disk_sha = hash_file(&abs, ChecksumAlgo::Sha256, cancel).await?;
+                    if disk_sha != file.sha256 {
+                        let previous = state_by_key.get(&key)
+                            .filter(|_| previous_state.as_ref().is_some_and(|s| s.pack_id == manifest.pack_id));
+                        if let Some(record) = keep_matching_merge(file, &abs, &meta, &disk_sha, previous).await {
+                            kept_by_user.push((file.clone(), record));
+                        } else {
+                            to_download.push(file.clone());
+                        }
+                    }
                 } else if let Some(prev) = state_by_key
                     .get(&key)
                     .filter(|r| r.kept_by_user.unwrap_or(false) && !file.required)
@@ -519,6 +633,7 @@ where
                             mode: prev.mode,
                             kept_by_user: Some(true),
                             target_sha256: Some(file.sha256.clone()),
+                            merge_keys_sha256: None,
                         },
                     ));
                 } else {
@@ -650,6 +765,7 @@ where
                     mode: FileMode::Managed,
                     kept_by_user: Some(true),
                     target_sha256: Some(file.sha256),
+                    merge_keys_sha256: None,
                 },
             ));
         }
@@ -716,6 +832,11 @@ where
 
     let download = pending_archive_bytes.saturating_add(pending_direct_bytes);
     let mut required = download.saturating_add(pending_extracted_bytes);
+    for f in files_to_stage.iter().filter(|f|managed_config(f)) {
+        let abs=safe_join(instance_dir,&f.path)?;
+        assert_real_inside(instance_dir,&abs).await?;
+        if tokio::fs::try_exists(abs).await? && !backup_targets.contains(&f.path) {backup_targets.push(f.path.clone());}
+    }
     for rel in &backup_targets {
         let path = safe_join(instance_dir, rel)?;
         assert_real_inside(instance_dir, &path).await?;
@@ -987,6 +1108,26 @@ where
         }
     }
 
+    let mut verified_merge_keys = HashMap::new();
+    // Only merge after verifying the pristine downloaded content. Fail before
+    // modifying the instance if any player file cannot be parsed safely.
+    for file in files_to_stage.iter().filter(|f|managed_config(f)) {
+        let rule=file.policy.as_ref().unwrap();
+        if rule.mode!="merge" {continue}
+        let staged=safe_join(&staging_files_dir,&file.path)?;
+        if let Some(digest) = checked_merge_keys(file, &staged, &file.sha256).await {
+            verified_merge_keys.insert(path_key(&file.path), digest);
+        }
+        let current=safe_join(instance_dir,&file.path)?;
+        assert_real_inside(instance_dir,&current).await?;
+        if !tokio::fs::try_exists(&current).await? {continue}
+        if tokio::fs::metadata(&current).await?.len()>2_097_152 || file.size>2_097_152 {
+            return Err(LauncherError::new(ErrorCode::Integrity,"Конфигурация больше 2 МБ",&file.path))
+        }
+        let merged=crate::config_policy::merge(&file.path,rule,&tokio::fs::read_to_string(current).await?,&tokio::fs::read_to_string(&staged).await?)
+            .map_err(|e|LauncherError::new(ErrorCode::Integrity,format!("Не удалось обновить {}",file.path),e))?;
+        tokio::fs::write(staged,merged).await?;
+    }
     cancel.check()?;
     if let Some(ref request) = preview {
         crate::library::check_root(request.profile, request.root, true)?;
@@ -1024,6 +1165,17 @@ where
     // Complete state metadata after the first file swap even if cancellation
     // arrives during this non-interruptible phase.
     cancel.check()?;
+    let mut changes = crate::types::ModChange {
+        version: manifest.version.clone(),
+        date: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
+        added: vec![], updated: vec![],
+        removed: delete_targets.iter().filter(|n| n.starts_with("mods/")).cloned().collect(),
+    };
+    for file in files_to_stage.iter().filter(|f| f.path.starts_with("mods/")) {
+        if tokio::fs::try_exists(safe_join(instance_dir,&file.path)?).await? {
+            changes.updated.push(file.path.clone());
+        } else { changes.added.push(file.path.clone()); }
+    }
     let commit_token = CancelToken::new();
     for file in &files_to_stage {
         let src = safe_join(&staging_files_dir, &file.path)?;
@@ -1059,11 +1211,21 @@ where
         let abs = safe_join(instance_dir, &file.path)?;
         let meta = tokio::fs::metadata(&abs).await?;
         let eff_mode = effective_file_mode(file);
-        let sha = if eff_mode == FileMode::Initial {
+        let merged = eff_mode == FileMode::Managed && is_merge(file);
+        let sha = if eff_mode == FileMode::Initial || merged {
             hash_file(&abs, ChecksumAlgo::Sha256, &commit_token).await?
         } else {
             file.sha256.clone()
         };
+        // A fingerprint must originate from the verified author template, not from an
+        // arbitrary local edit. An already matching full-file hash is equally trustworthy.
+        let merge_keys_sha256 = if merged {
+            match verified_merge_keys.remove(&path_key(&file.path)) {
+                Some(known) => Some(known),
+                None if sha == file.sha256 => checked_merge_keys(file, &abs, &file.sha256).await,
+                None => None,
+            }
+        } else { None };
         next_managed.insert(
             file.path.clone(),
             ManagedFileRecord {
@@ -1071,8 +1233,9 @@ where
                 size: meta.len(),
                 mtime_ms: modified_ms(&meta),
                 mode: eff_mode,
-                kept_by_user: None,
-                target_sha256: None,
+                kept_by_user: merged.then_some(true),
+                target_sha256: merged.then(||policy_digest(file)),
+                merge_keys_sha256,
             },
         );
     }
@@ -1087,7 +1250,52 @@ where
 
     write_json_atomic(&local_manifest_path(instance_dir), manifest).await?;
     write_json_atomic(&state_file_path(instance_dir), &next_state).await?;
+    if !changes.added.is_empty() || !changes.updated.is_empty() || !changes.removed.is_empty() {
+        let path = meta_dir.join("mod-history.json");
+        let mut history = mod_history(instance_dir).await;
+        history.insert(0,changes);
+        history.truncate(12);
+        if let Err(e) = write_json_atomic(&path,&history).await {
+            log.warn("history",format!("Не удалось сохранить историю модов: {e}"));
+        }
+    }
     remove_quiet(&staging_dir).await;
 
     Ok(next_state)
+}
+
+pub async fn mod_history(instance: &Path) -> Vec<crate::types::ModChange> {
+    let path=instance.join(LAUNCHER_META_DIR).join("mod-history.json");
+    if !tokio::fs::symlink_metadata(&path).await.is_ok_and(|m| m.is_file() && m.len()<=8*1024*1024) ||
+       assert_real_inside(instance,&path).await.is_err(){return vec![]}
+    read_json_file(&path).await.ok().flatten().unwrap_or_default()
+}
+
+
+#[cfg(test)]
+mod merge_digest_tests {
+    use super::*;
+    use crate::{config_policy::Policy, types::ManifestFileSource};
+    fn digest(path: &str, key: &str, data: &str) -> Option<String> {
+        let file = ManifestFile {
+            path: path.into(), size: 0, sha256: String::new(), mode: FileMode::Managed, required: true,
+            policy: Some(Policy {mode: "merge".into(), keys: vec![key.into()]}),
+            source: ManifestFileSource::Url {url: String::new()},
+        };
+        merge_key_digest(&file, data.as_bytes())
+    }
+    #[test]
+    fn compares_only_the_selected_typed_or_flat_values() {
+        for (path, key, initial, cosmetic, changed, missing) in [
+            ("config/a.toml", "a.level", "[a]\nlevel=2\nx='a'", "[a]\nlevel = 2 # keep\nx='b'", "[a]\nlevel='2'", "[a]\nx=2"),
+            ("config/a.properties", "a.level", "a.level=2\nx=a", "a.level=2\nx=b\n# notes", "a.level=3\nx=b", "level=2"),
+            ("config/a.yml", "a.level", "a.level: 2\nx: a", "# test\na.level: 2 # keep\nx: b", "a.level: 4", "level: 2"),
+            ("config/a.json", "a", r#"{"a":{"x":1,"y":2},"b":0}"#, r#"{"a":{"y":2,"x":1},"b":1}"#, r#"{"a":{"x":"1","y":2}}"#, r#"{"x":1,"y":2}"#),
+        ] {
+            let expected = digest(path, key, initial).expect("fixture has a selected value");
+            assert_eq!(digest(path, key, cosmetic).as_ref(), Some(&expected), "{path}");
+            assert!(digest(path, key, changed).is_some_and(|v| v != expected), "{path}");
+            assert!(digest(path, key, missing).is_none(), "{path}");
+        }
+    }
 }

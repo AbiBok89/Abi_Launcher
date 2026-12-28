@@ -1,3 +1,7 @@
+import { Performance } from './components/Performance'
+import { restorable } from './utils/jobs'
+import {Activity,reportCrash,notify,restoreDesign} from './components/Activity'
+import { useSaved } from './utils/useSaved'
 import { JobQueue, jobNames, type Job, type QueueItem } from './utils/jobs'
 import { UpdatePreviewDialog } from './components/UpdatePreview'
 import type { UpdatePreview } from '@shared/types'
@@ -206,7 +210,13 @@ export function App() {
 
   const [progressByPack, setProgressByPack] = useState<Record<string, ProgressEvent>>({})
   const [queued, setQueued] = useState<QueueItem[]>([])
-  const [queue] = useState(() => new JobQueue(setQueued))
+  const [queue] = useState(() => new JobQueue(setQueued,jobs=>{
+    try{localStorage.setItem('jobs.v1',JSON.stringify(jobs))}catch{}
+  }))
+  const [schedule,setSchedule]=useSaved<Record<string,string>>('schedule.v1',{})
+  const [lastRun,setLastRun]=useSaved<Record<string,string>>('lastRun.v1',{})
+  const [replay,setReplay]=useSaved<Job[]>('jobs.v1',[])
+  const restored=useRef(false)
   const lastJobs = useRef(new Map<string, Job>())
   const [paused, setPaused] = useState<Record<string, boolean>>({})
   const [limitKib, setLimitKib] = useState(() => {
@@ -272,6 +282,7 @@ export function App() {
 
   const pushToast = useCallback((message: string, tone: 'info' | 'ok' | 'warn' = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    notify(message)
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }])
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -534,6 +545,7 @@ export function App() {
       setLogs((prev) => [...prev.slice(-1199), entry])
     })
     const unsubGameCrashed = window.abi.onGameCrashed((report) => {
+      reportCrash(report)
       setSmartCrashByPack((prev) => ({ ...prev, [report.packKey]: report }))
       setActiveCrashModal(report)
     })
@@ -721,6 +733,7 @@ export function App() {
       memoryMb?: number | null
       javaPath?: string | null
       extraJvmArgs?: string | null
+      resolution?: Settings["resolution"] | null
       jvmPreset?: JvmPreset | null
     }
   ) => {
@@ -853,6 +866,7 @@ export function App() {
       packName: packsRef.current.find(p => p.key === packKey)?.name ?? packKey,
       finishedAt: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
     }
+    notify(record.packName+' · '+record.action)
     setCompletedTasks(prev => [record, ...prev.slice(0, 19)])
     if (!result.ok && result.error.code === 'filesystem') void checkLibrary()
     return result
@@ -945,6 +959,38 @@ export function App() {
     }
     return true
   }
+
+  useEffect(()=>{
+    if(!activeProfile || !packs.length || !settings)return
+    if(!restored.current) {
+      restored.current=true
+      const jobs=restorable(replay).filter(job=>packs.some(p=>p.key===job.packKey))
+      if(jobs.length){
+        setDownloadsOpen(true)
+        pushToast('Восстановлено задач · '+jobs.length,'info')
+        for(const job of jobs) {
+          if(job.kind==='install')void handleInstallPack(job.packKey)
+          if(job.kind==='repair')void handleRepairPack(job.packKey)
+          if(job.kind==='check')void handleCheckPack(job.packKey)
+        }
+      } else setReplay([])
+    }
+    const tick=()=>{
+      const now=new Date(),date=now.toLocaleDateString('sv-SE')
+      const at=now.toTimeString().slice(0,5)
+      const today={...lastRun}
+      for(const pack of packs){
+        const time=schedule[pack.key]
+        if(!time||at<time||today[pack.key]===date||!pack.installedVersion||queue.has(pack.key)||pack.status==='running')continue
+        today[pack.key]=date
+        void handleInstallPack(pack.key)
+      }
+      if(JSON.stringify(today)!==JSON.stringify(lastRun))setLastRun(today)
+    }
+    tick()
+    const timer=setInterval(tick,30000)
+    return ()=>clearInterval(timer)
+  },[activeProfile,catalog,settings,schedule,lastRun])
 
   const handlePlayPack = async (packKey: string, options: PlayOptions) => {
     const res = await execute({packKey, kind: 'play', joinServer: options.joinServer}, () => window.abi.playPack(packKey, options))
@@ -1115,7 +1161,7 @@ export function App() {
     selected?.recommendedMemoryMb ??
     8192
   const hasAnyOverride = Boolean(
-    selectedOverride?.memoryMb ||
+    selectedOverride?.resolution || selectedOverride?.memoryMb ||
       selectedOverride?.javaPath ||
       selectedOverride?.extraJvmArgs ||
       selectedOverride?.jvmPreset
@@ -1145,7 +1191,7 @@ export function App() {
       case 'conflict':
         return 'Решить конфликты'
       case 'launching':
-        return 'Запуск игры…'
+        return progressByPack[pack.key]?.label === 'Запуск Java' ? 'Запуск Java…' : progressByPack[pack.key]?.label === 'Проверка модуля авторизации' ? 'Авторизация…' : 'Запуск игры…'
       case 'running':
         return 'Открыть консоль'
       case 'error':
@@ -1181,7 +1227,7 @@ export function App() {
 
   return (
     <MotionConfig reducedMotion={reducedMotion ? 'always' : 'user'}>
-      <div className={`plus-app flex flex-col h-screen w-screen bg-[#edf2f8] dark:bg-[#080c12] text-slate-900 dark:text-slate-100 overflow-hidden relative${reducedMotion ? ' plus-reduced-motion' : ''}`}>
+      <div ref={restoreDesign} className={`plus-app flex flex-col h-screen w-screen bg-[#edf2f8] dark:bg-[#080c12] text-slate-900 dark:text-slate-100 overflow-hidden relative${reducedMotion ? ' plus-reduced-motion' : ''}`}>
         {/* Frameless Desktop Titlebar */}
         <header
           data-tauri-drag-region
@@ -1199,7 +1245,7 @@ export function App() {
               data-tauri-drag-region
               className="text-xs font-mono-tabular text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0"
             >
-              v{appInfo?.version ?? '0.6.2'}
+              v{appInfo?.version ?? '0.8.0'}
             </span>
             {(updateState?.phase === 'downloading' || updateState?.phase === 'installing') && (
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-600/12 dark:bg-emerald-500/15 text-[11px] font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
@@ -1213,6 +1259,7 @@ export function App() {
 
           <div className="titlebar-no-drag flex items-center h-full">
             <div className="flex items-center gap-1 pr-2">
+              <Activity packs={packs} version={appInfo?.version}/>
               <button
                 type="button"
                 onClick={() => setDownloadsOpen((v) => !v)}
@@ -2145,6 +2192,7 @@ export function App() {
                         {/* TAB: PACK SETTINGS */}
                         {packTab === 'settings' && settings && (
                           <div className="space-y-6">
+                            <Performance key={selected.key} pack={selected} ram={systemMemMb} current={selectedOverride} save={patch=>updatePackOverride(selected.key,patch)}/>
                             <div className="flex flex-wrap items-center justify-between gap-3">
                               <div>
                                 <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
@@ -2341,6 +2389,7 @@ export function App() {
                         {packTab === 'files' && (
                           <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-400">Открываем раздел…</div>}>
 <PackContentManager
+                            onSafePlay={() => void handlePrimaryAction(selected, { safeMode: true })}
                             pack={selected}
                             isBusy={selectedIsBusy}
                             isRepairing={repairingPackKey === selected.key}
@@ -2496,6 +2545,8 @@ export function App() {
             progressByPack={progressByPack}
             completedTasks={completedTasks}
             queued={queued}
+                    schedule={schedule} promote={id=>queue.promote(id)}
+                    setTime={(key,time)=>{const copy={...schedule};if(time)copy[key]=time;else delete copy[key];setSchedule(copy)}}
             removeQueued={id => queue.cancel(id)}
             paused={paused}
             limitKib={limitKib}

@@ -19,6 +19,14 @@ pub fn analyze_crash_text(
     let combined = format!("{crash_text}\n{latest_log_tail}");
     let lower = combined.to_ascii_lowercase();
 
+    if lower.contains("invalid session") || lower.contains("failed to verify username") {
+        return (CrashDiagnosisCategory::Unknown, "Сервер не подтвердил сессию".into(),
+            "Войдите в аккаунт заново. Если ошибка повторится, откройте Настройки → Сеть и каталог → Проверить маршрут.".into());
+    }
+    if lower.contains("could not reserve enough space") || lower.contains("native memory allocation (malloc) failed") {
+        return (CrashDiagnosisCategory::Oom, "Java не смогла выделить системную память".into(),
+            "Закройте лишние приложения, проверьте 64-битную Java и уменьшите выделенную игре память, оставив запас для системы.".into());
+    }
     // 1. Нехватка памяти (OOM)
     if lower.contains("outofmemoryerror")
         || lower.contains("java heap space")
@@ -132,8 +140,7 @@ pub fn analyze_crash_text(
         || lower.contains("caught exception from")
         || lower.contains("suspicious classes")
         || lower.contains("net.fabricmc.loader.impl.formattedexception")
-        || lower.contains("net.minecraftforge.fml")
-        || lower.contains("net.neoforged")
+
     {
         return (
             CrashDiagnosisCategory::Mod,
@@ -159,7 +166,7 @@ pub fn analyze_crash_text(
     (
         CrashDiagnosisCategory::Unknown,
         "Непредвиденное завершение Minecraft".to_string(),
-        "Скопируйте полный краш-репорт и отправьте его администратору проекта. Также можно попробовать «Починить сборку».".to_string(),
+        "Проверьте файлы и моды сборки. Если сбой повторится, нажмите «Отправить отчёт» внизу окна.".to_string(),
     )
 }
 
@@ -364,4 +371,12 @@ mod tests {
         assert!(!safe.contains("another-fake-888"));
         assert!(safe.contains("<скрыто>"));
     }
+}
+
+#[test]
+fn distinguishes_native_memory_and_login_from_forge_context() {
+    let (kind,_,hint)=analyze_crash_text("Could not reserve enough space", "net.minecraftforge.fml",Some(1));
+    assert_eq!(kind,CrashDiagnosisCategory::Oom);
+    assert!(hint.contains("уменьшите"));
+    assert!(analyze_crash_text("Invalid session", "net.neoforged",Some(1)).1.contains("сессию"));
 }

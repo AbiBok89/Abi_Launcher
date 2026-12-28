@@ -1,27 +1,31 @@
 {
   "name": "abilauncher",
   "productName": "AbiLauncher",
-  "version": "0.6.2",
+  "version": "0.8.0",
   "description": "AbiLauncher — лаунчер Minecraft Java Edition для авторских сборок",
   "author": "AbiBok89",
   "license": "MIT",
   "private": true,
-  "main": "./out/main/index.js",
   "scripts": {
     "dev": "tauri dev",
     "dev:renderer": "vite --config vite.renderer.config.ts",
     "build": "vite build --config vite.renderer.config.ts",
     "build:renderer": "vite build --config vite.renderer.config.ts",
     "tauri": "tauri",
-    "start": "electron-vite preview",
+    "start": "tauri dev",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
+    "release:check": "node tools/release-review.mjs",
+    "release:publish": "node tools/release-review.mjs --publish",
     "dist:win": "tauri build --no-bundle",
     "dist:linux": "tauri build --bundles appimage",
     "pack-tool": "tsx --tsconfig tsconfig.node.json tools/publish/build-manifest.ts"
   },
   "overrides": {
-    "@xmcl/unzip": "2.1.2"
+    "@xmcl/unzip": "2.1.2",
+    "@xmcl/forge-site-parser": {
+      "node-html-parser": "^9.0.23"
+    }
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.12.5",
@@ -31,34 +35,30 @@
     "@types/yauzl": "^3.4.0",
     "@types/yazl": "^3.3.1",
     "@vitejs/plugin-react": "^6.3.0",
-    "electron": "^45.3.4",
-    "electron-builder": "^26.18.0",
-    "electron-vite": "^6.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.3.8",
     "vitest": "^5.1.0",
-    "yazl": "^3.3.1"
+    "yazl": "^3.3.1",
+    "@xmcl/core": "^2.16.3",
+    "@xmcl/installer": "^6.4.3",
+    "tar": "^8.2.1",
+    "yauzl": "^3.4.0"
   },
   "allowScripts": {
-    "esbuild@0.28.2": true,
-    "electron@45.3.4": true,
-    "electron-winstaller@5.4.0": true
+    "esbuild@0.28.2": true
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "@tauri-apps/plugin-opener": "^2.7.3",
-    "@xmcl/core": "^2.16.3",
-    "@xmcl/installer": "^6.3.7",
     "lucide-react": "^1.77.0",
     "motion": "^14.14.0",
+    "skinview3d": "^3.4.1",
     "tailwindcss": "^4.3.5",
-    "tar": "^7.5.23",
-    "yauzl": "^3.4.0",
     "zod": "^4.6.7"
   }
 }

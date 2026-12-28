@@ -346,12 +346,27 @@ pub fn parse_and_validate_manifest(raw: &str) -> AppResult<ManifestJson> {
                 format!("Дубликат пути «{}».", rf.path),
             ));
         }
+        // Older clients must leave merged files intact. Only policy-aware clients manage individual keys.
+        let (mut mode, mut required) = (rf.mode, rf.required);
+        if let Some(rule)=&rf.policy {
+            if rule.mode=="merge" && mode==crate::types::FileMode::Initial && !required {
+                mode=crate::types::FileMode::Managed;
+                required=true;
+            }
+            crate::config_policy::validate(&rf.path,rule).map_err(|e|LauncherError::new(ErrorCode::ManifestInvalid,"Ошибка правила настроек",e))?;
+            if !matches!(rule.mode.as_str(),"initial"|"merge"|"mandatory") ||
+               ((rule.mode=="initial") != (mode==crate::types::FileMode::Initial)) ||
+               (rule.mode!="initial" && !required) {
+                return Err(LauncherError::new(ErrorCode::ManifestInvalid,"Противоречивое правило настроек",&rf.path));
+            }
+        }
         files.push(ManifestFile {
+            policy:rf.policy,
             path: rf.path,
             size: rf.size,
             sha256: rf.sha256,
-            mode: rf.mode,
-            required: rf.required,
+            mode,
+            required,
             source,
         });
     }
@@ -401,6 +416,7 @@ pub async fn save_local_pack_meta(instance_dir: &Path, meta: &LocalPackMeta) -> 
 }
 
 pub struct CatalogService {
+    choices:serde_json::Value,
     user_data_dir: PathBuf,
     http: Client,
     log: AppLogger,
@@ -410,6 +426,7 @@ pub struct CatalogService {
 impl CatalogService {
     pub fn new(user_data_dir: PathBuf, http: Client, log: AppLogger) -> Self {
         Self {
+            choices:crate::distribution::preferences(&user_data_dir),
             user_data_dir,
             http,
             log,
@@ -511,7 +528,8 @@ impl CatalogService {
             match self.fetch_pack_infos_from_repo(&src, cancel).await {
                 Ok(infos) => {
                     for info in infos {
-                        let pack_key = make_pack_key(&src.repo, &info.id);
+                        let mut pack_key = make_pack_key(&src.repo, &info.id);
+                        if !info.channel.is_empty(){pack_key.push_str(&format!("__{}",info.channel));}
                         if !seen_keys.insert(pack_key.clone()) {
                             continue;
                         }
@@ -563,7 +581,7 @@ impl CatalogService {
                             status,
                             last_error: None,
                             conflicts: Vec::new(),
-                            warnings: Vec::new(),
+                            warnings: info.block.clone().into_iter().collect(),
                             playtime_seconds: 0,
                             last_played_at: None,
                         };
@@ -627,6 +645,9 @@ impl CatalogService {
                     let installed =
                         read_installed_pack_version(&settings.install_dir, &item.view.key).await;
                     let mut view = item.view;
+                    let mut expected=make_pack_key(&item.source_ref.repo,&view.id);
+                    if let Some(ch)=self.choices[item.source_ref.repo.to_ascii_lowercase()]["channel"].as_str(){expected.push_str(&format!("__{ch}"))}
+                    if view.key!=expected{continue}
                     let inst_dir = Path::new(&settings.install_dir)
                         .join("instances")
                         .join(&view.key);
@@ -645,6 +666,7 @@ impl CatalogService {
                     view.warnings.clear();
 
                     let info = PackInfoJson {
+            digest:None,channel:String::new(),block:None,
                         schema_version: 1,
                         id: view.id.clone(),
                         name: view.name.clone(),
@@ -747,6 +769,7 @@ impl CatalogService {
             {
                 Ok(raw) => {
                     if cand.ends_with("launcher-index.json") {
+                        if src.official && option_env!("ABI_PACK_PUBLIC_KEY").is_some(){return Err(crate::distribution::invalid("Требуется подписанный pack.json"))}
                         let legacy: LegacyLauncherIndex =
                             serde_json::from_str(&raw).map_err(|e| {
                                 LauncherError::new(
@@ -758,9 +781,11 @@ impl CatalogService {
                         return legacy_to_pack_infos(legacy);
                     }
                     if let Ok(info) = serde_json::from_str::<PackInfoJson>(&raw) {
+                        let info=crate::distribution::select(&raw,info,&self.choices[src.repo.to_ascii_lowercase()],src.official)?;
                         validate_pack_info(&info)?;
                         return Ok(vec![info]);
                     }
+                    if src.official && option_env!("ABI_PACK_PUBLIC_KEY").is_some(){return Err(crate::distribution::invalid("Требуется подписанный pack.json"))}
                     if let Ok(legacy) = serde_json::from_str::<LegacyLauncherIndex>(&raw) {
                         return legacy_to_pack_infos(legacy);
                     }
@@ -891,7 +916,7 @@ impl CatalogService {
         cancel: &CancelToken,
     ) -> AppResult<PackInfoJson> {
         let infos = self.fetch_pack_infos_from_repo(src, cancel).await?;
-        match &src.pack_id {
+        let info=match &src.pack_id {
             Some(id) => infos.into_iter().find(|i| &i.id == id),
             None => infos.into_iter().next(),
         }
@@ -905,7 +930,9 @@ impl CatalogService {
                     src.pack_id.as_deref().unwrap_or("")
                 ),
             )
-        })
+        })?;
+        if let Some(message)=info.block.as_ref(){return Err(crate::distribution::invalid(message.clone()))}
+        Ok(info)
     }
 
     pub async fn fetch_pack_and_manifest(
@@ -925,7 +952,14 @@ impl CatalogService {
             cancel,
         )
         .await?;
+        if let Some(digest)=pack.digest.as_ref(){
+            use sha2::Digest;
+            if hex::encode(sha2::Sha256::digest(raw_manifest.as_bytes()))!=*digest {
+                return Err(crate::distribution::invalid("Контрольная сумма манифеста не совпала"))
+            }
+        }
         let manifest = parse_and_validate_manifest(&raw_manifest)?;
+        if manifest.version!=pack.version{return Err(crate::distribution::invalid("Версия манифеста не совпала с описанием"))}
 
         if manifest.pack_id != pack.id {
             return Err(LauncherError::new(
@@ -1098,6 +1132,7 @@ fn legacy_to_pack_infos(index: LegacyLauncherIndex) -> AppResult<Vec<PackInfoJso
         let server = filter_allowed_server(parse_server_address(&m.name, m.server_address.as_deref()))
             .or_else(|| default_pack_server(&pack_id));
         let info = PackInfoJson {
+            digest:None,channel:String::new(),block:None,
             schema_version: 1,
             id: pack_id,
             name: m.name.clone(),

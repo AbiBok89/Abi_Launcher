@@ -505,6 +505,14 @@ where
         return Err(describe_http_status(res.status(), url));
     }
 
+    if res.status() == StatusCode::PARTIAL_CONTENT {
+        let header = res.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok());
+        if !valid_range(header, existing, expected_size) {
+            let _ = tokio::fs::remove_file(part).await;
+            return Err(LauncherError::new(ErrorCode::Integrity, "Некорректный диапазон докачки",
+                "Сервер прислал другой фрагмент файла. Загрузка начнётся заново."));
+        }
+    }
     let append = res.status().as_u16() == 206 && existing > 0;
     if !append && existing > 0 {
         on_bytes(-(existing as i64));
@@ -551,4 +559,17 @@ where
     }
     file.flush().await?;
     Ok(())
+}
+
+fn valid_range(header:Option<&str>, offset:u64, size:Option<u64>)->bool {
+    let Some(total)=size.filter(|n|*n>offset) else{return false};
+    header.is_some_and(|v| v==format!("bytes {offset}-{}/{total}",total-1))
+}
+
+#[test]
+fn validates_download_range_before_append(){
+    assert!(valid_range(Some("bytes 5-9/10"),5,Some(10)));
+    assert!(!valid_range(Some("bytes 4-9/10"),5,Some(10)));
+    assert!(!valid_range(Some("bytes 5-19/20"),5,Some(10)));
+    assert!(!valid_range(None,5,Some(10)));
 }
