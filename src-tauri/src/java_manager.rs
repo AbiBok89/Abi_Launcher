@@ -181,7 +181,7 @@ async fn list_managed_executables(install_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn collect_system_java_candidates() -> Vec<PathBuf> {
+pub(crate) fn collect_system_java_candidates() -> Vec<PathBuf> {
     let mut cands = Vec::new();
     let exe_name = java_exe_name();
 

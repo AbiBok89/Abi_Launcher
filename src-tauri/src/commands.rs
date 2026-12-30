@@ -441,6 +441,24 @@ pub async fn pack_cancel(
 }
 
 #[tauri::command]
+pub async fn open_hang_archives(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppContext>,
+) -> Result<ResultDto<String>, ()> {
+    let result: AppResult<String> = async {
+        assert_main_window(&window)?;
+        let dir = crate::hang_watch::directory(state.service.user_data_dir()).await?;
+        let path = dir.to_string_lossy().into_owned();
+        app.opener().open_path(path.clone(), None::<&str>).map_err(|e| {
+            LauncherError::new(ErrorCode::Filesystem, "Не удалось открыть папку", e.to_string())
+        })?;
+        Ok(path)
+    }.await;
+    Ok(ResultDto::from_result(result))
+}
+
+#[tauri::command]
 pub async fn pack_open_folder(
     app: AppHandle,
     window: WebviewWindow,
@@ -866,17 +884,23 @@ pub async fn pack_export_crash_bundle(
     window: WebviewWindow,
     state: State<'_, AppContext>,
     pack_key: String,
+    hang: Option<bool>,
 ) -> Result<ResultDto<Option<String>>, ()> {
     if let Err(e) = assert_main_window(&window) {
         return Ok(ResultDto::from_result(Err(e)));
     }
     let res: AppResult<Option<String>> = async {
-        let (suggested_name, bytes) = state.service.export_crash_bundle_zip(&pack_key).await?;
+        let hang = hang.unwrap_or(false);
+        let (suggested_name, bytes) = if hang {
+            state.service.export_hang_zip(&pack_key).await?
+        } else {
+            state.service.export_crash_bundle_zip(&pack_key).await?
+        };
         let (tx, rx) = oneshot::channel();
         app.dialog()
             .file()
             .set_parent(&window)
-            .set_title("Сохранить архив логов краша (.zip)")
+            .set_title(if hang {"Сохранить дамп потоков и журналы (.zip)"} else {"Сохранить архив логов краша (.zip)"})
             .set_file_name(&suggested_name)
             .add_filter("ZIP-архив", &["zip"])
             .save_file(move |p| {

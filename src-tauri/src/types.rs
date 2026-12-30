@@ -475,6 +475,10 @@ pub struct CrashReportView {
     pub crash_file_path: Option<String>,
     pub excerpt: String,
     pub full_report_text: String,
+    #[serde(skip)]
+    pub session_file: Option<CrashFileReportView>,
+    #[serde(skip)]
+    pub fatal_log: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -8,8 +8,8 @@ use crate::mc_version::{
 };
 use crate::minecraft_installer::PreparedRuntime;
 use crate::storage::total_system_memory_mb;
-use crate::types::{CrashFileReportView, CrashReportView, Profile, Resolution, ServerRef};
-use chrono::{DateTime, Utc};
+use crate::types::{CrashReportView, Profile, Resolution, ServerRef};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use zip::ZipArchive;
@@ -644,61 +644,6 @@ pub fn build_launch_arguments_with_preset(
     args
 }
 
-pub async fn find_latest_crash_report(
-    instance_dir: &Path,
-    min_mtime_secs: Option<u64>,
-) -> Option<CrashFileReportView> {
-    let crash_dir = instance_dir.join("crash-reports");
-    let mut rd = tokio::fs::read_dir(&crash_dir).await.ok()?;
-    let mut best: Option<(String, u64, PathBuf)> = None;
-
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".txt") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata().await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        if let Some(threshold) = min_mtime_secs {
-            if mtime < threshold {
-                continue;
-            }
-        }
-        if best.as_ref().is_none_or(|(_, best_t, _)| mtime > *best_t) {
-            best = Some((name, mtime, entry.path()));
-        }
-    }
-
-    let (file_name, mtime_secs, path) = best?;
-    let (bytes,cut) = crate::fsutil::read_window(&path,32*1024,false).await?;
-    let content_full = String::from_utf8_lossy(&bytes);
-    let content = if cut {
-        let truncated: String = content_full.chars().take(12000).collect();
-        format!("{truncated}\n\n... (отчёт сокращён, полный файл: {file_name})")
-    } else {
-        content_full.into_owned()
-    };
-
-    let modified_dt: DateTime<Utc> =
-        DateTime::from_timestamp(mtime_secs as i64, 0).unwrap_or_else(Utc::now);
-    Some(CrashFileReportView {
-        file_name,
-        modified_at: modified_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        content,
-    })
-}
-
 pub struct GameExitReport {
     pub pack_key: String,
     pub exit_code: Option<i32>,
@@ -728,7 +673,7 @@ pub async fn launch_game<FS, FE>(
     on_exited: FE,
 ) -> AppResult<()>
 where
-    FS: FnOnce() + Send + 'static,
+    FS: FnOnce(std::sync::Arc<crate::live_jvm::LiveJvm>) + Send + 'static,
     FE: FnOnce(GameExitReport) + Send + 'static,
 {
     let cancel = CancelToken::new();
@@ -784,11 +729,6 @@ where
     );
     log.info("minecraft", format!("Java: {}", runtime.java.path));
 
-    let launch_started_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs().saturating_sub(2))
-        .unwrap_or(0);
-
     let mut cmd = Command::new(&runtime.java.path);
     cmd.args(&args)
         .current_dir(instance_dir)
@@ -802,6 +742,7 @@ where
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    let files = crate::session_files::SessionFiles::begin(instance_dir).await;
     let mut child = cmd.spawn().map_err(|e| {
         LauncherError::new(
             ErrorCode::LaunchFailed,
@@ -817,7 +758,9 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    on_started();
+    let pid = child.id().unwrap_or_default();
+    let live = crate::live_jvm::LiveJvm::new(pid, &runtime.java.path);
+    on_started(live.clone());
 
     let log_out = log.clone();
     let out_task = tokio::spawn(async move {
@@ -850,6 +793,8 @@ where
 
     tokio::spawn(async move {
         let status = child.wait().await;
+        live.exited();
+        let ended = SystemTime::now();
         let _ = out_task.await;
         let _ = err_task.await;
 
@@ -861,17 +806,18 @@ where
         );
 
         let (legacy_crash, smart_crash) = if exit_code != Some(0) {
-            let legacy = find_latest_crash_report(&inst_owned, Some(launch_started_secs)).await;
-            let smart = build_smart_crash_report(
+            let legacy = files.report(&inst_owned, ended, &log_exit).await;
+            let mut smart = build_smart_crash_report(
                 &log_exit,
                 &key_owned,
                 &name_owned,
                 &inst_owned,
                 exit_code,
-                Some(launch_started_secs),
+                legacy.clone(),
                 &safe_launch_params,
             )
             .await;
+            smart.fatal_log = files.fatal_log(&inst_owned, pid, ended, &log_exit).await;
             (legacy, Some(smart))
         } else {
             (None, None)

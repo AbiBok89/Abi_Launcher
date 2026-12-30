@@ -1,6 +1,6 @@
 [package]
 name = "abilauncher"
-version = "0.8.0"
+version = "0.8.1"
 description = "AbiLauncher — лаунчер Minecraft Java Edition для авторских сборок"
 authors = ["AbiBok89"]
 license = "MIT"
@@ -30,6 +30,7 @@ serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "gzip"] }
 futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
@@ -45,7 +46,7 @@ unicode-normalization = "0.1"
 discord-rich-presence = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_Dns", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = ["Win32_System_SystemInformation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_Dns", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1

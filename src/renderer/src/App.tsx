@@ -499,6 +499,11 @@ export function App() {
     })
     const unsubGame = window.abi.onGameEvent((ev) => {
       if (ev.state === 'started') {
+        setSmartCrashByPack(prev => {
+          const next = { ...prev }
+          delete next[ev.packKey]
+          return next
+        })
         setLastCrashByPack((prev) => {
           if (!prev[ev.packKey]) return prev
           const next = { ...prev }
@@ -520,28 +525,11 @@ export function App() {
               ts: new Date().toISOString()
             }
           }))
-          if (!ev.crashReport) {
-            void window.abi.getLatestCrashReport(ev.packKey).then((res) => {
-              if (res.ok && res.value) {
-                setLastCrashByPack((prev) => ({
-                  ...prev,
-                  [ev.packKey]: {
-                    ...(prev[ev.packKey] ?? {
-                      packKey: ev.packKey,
-                      exitCode: ev.exitCode ?? null,
-                      crashReportPath: ev.crashReportPath ?? null,
-                      ts: new Date().toISOString()
-                    }),
-                    crashReport: res.value!.content
-                  }
-                }))
-              }
-            })
-          }
         }
       }
     })
     const unsubLog = window.abi.onLog((entry) => {
+      if (entry.scope === 'hang-result') pushToast(entry.message, entry.level === 'info' ? 'ok' : 'warn')
       setLogs((prev) => [...prev.slice(-1199), entry])
     })
     const unsubGameCrashed = window.abi.onGameCrashed((report) => {
@@ -561,7 +549,7 @@ export function App() {
       unsubLog()
       unsubGameCrashed()
     }
-  }, [refreshJava, reloadCatalog, setAuthModalState])
+  }, [refreshJava, reloadCatalog, setAuthModalState, pushToast])
 
   const packs = catalog?.packs ?? []
   const selected = useMemo(
@@ -1245,7 +1233,7 @@ export function App() {
               data-tauri-drag-region
               className="text-xs font-mono-tabular text-slate-400 dark:text-slate-500 whitespace-nowrap shrink-0"
             >
-              v{appInfo?.version ?? '0.8.0'}
+              v{appInfo?.version ?? '0.8.1'}
             </span>
             {(updateState?.phase === 'downloading' || updateState?.phase === 'installing') && (
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-600/12 dark:bg-emerald-500/15 text-[11px] font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
@@ -1715,6 +1703,7 @@ export function App() {
               <div className="flex-1 overflow-y-auto">
                 <Suspense fallback={<div role="status" className="p-6 text-sm text-slate-400">Открываем раздел…</div>}>
 <GlobalSettingsView
+                  hangAccount={activeAuthSession ?? undefined}
                   appInfo={appInfo}
                   settings={settings}
                   systemTheme={systemTheme}
@@ -2598,6 +2587,18 @@ export function App() {
                   pushToast(res.error.message, 'warn')
                 }
               })
+            }}
+            onOpenHangs={appInfo?.platform === 'win32' ? async () => {
+              const res = await window.abi.openHangArchives?.()
+              if (res && !res.ok) pushToast(res.error.message, 'warn')
+            } : undefined}
+            onExportHang={async (packKey) => {
+              const res = await window.abi.exportCrashBundle?.(packKey, true)
+              if (res?.ok && res.value) {
+                pushToast('Дамп потоков и журналы сохранены. Перед передачей проверьте архив на личные данные.', 'ok')
+              } else if (res && !res.ok && res.error.code !== 'cancelled') {
+                pushToast(res.error.message, 'warn')
+              }
             }}
             onExportCrashBundle={(packKey) => {
               void window.abi.exportCrashBundle?.(packKey).then((res) => {

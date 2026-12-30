@@ -25,7 +25,7 @@ fn attach_name(body: &mut Value, preview: &Value, consent: bool) {
     }
 }
 
-fn share_files(bytes: Vec<u8>, personal: Vec<String>) -> Option<Value> {
+pub(crate) fn share_files(bytes: Vec<u8>, personal: Vec<String>) -> Option<Value> {
     use std::io::Read;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let mut files = json!({});
@@ -36,7 +36,8 @@ fn share_files(bytes: Vec<u8>, personal: Vec<String>) -> Option<Value> {
         let name = entry.name().ok()?.into_owned();
         let dest = match name.as_str() {
             "summary.json" => "environment.json",
-            "logs/latest.log"
+            "java-threads.txt"
+            | "logs/latest.log"
             | "logs/debug.log"
             | "logs/launcher.log"
             | "crash-report.txt"
@@ -50,7 +51,20 @@ fn share_files(bytes: Vec<u8>, personal: Vec<String>) -> Option<Value> {
             _ => continue,
         };
         let mut raw = String::new();
-        entry.take(2 * 1024 * 1024).read_to_string(&mut raw).ok()?;
+        if dest == "java-threads.txt" {
+            entry.take(9 * 1024 * 1024).read_to_string(&mut raw).ok()?;
+            let mut short = String::new();
+            for part in raw.split("Снимок потоков Java").skip(1).take(2) {
+                short.push_str("Снимок потоков Java");
+                let mut end = part.len().min(440 * 1024);
+                while !part.is_char_boundary(end) { end -= 1; }
+                short.push_str(&part[..end]);
+                if end < part.len() { short.push_str("\n[снимок сокращён]\n"); }
+            }
+            raw = short;
+        } else {
+            entry.take(2 * 1024 * 1024).read_to_string(&mut raw).ok()?;
+        }
         let mut text = String::new();
         for line in raw.lines() {
             if dest == "hs_err.log" && line.contains("Environment Variables:") {
@@ -79,7 +93,7 @@ fn share_files(bytes: Vec<u8>, personal: Vec<String>) -> Option<Value> {
     Some(files)
 }
 
-fn endpoint() -> Result<String, String> {
+pub(crate) fn endpoint() -> Result<String, String> {
     let dst = std::env::var("ABI_DIAGNOSTICS_URL")
         .unwrap_or_else(|_| "https://abiclub.of.by/api/diagnostics".into());
     match dst.trim_end_matches('/') {
@@ -130,7 +144,7 @@ fn jar_names(paths: &[String]) -> Vec<&str> {
         .collect()
 }
 
-fn context(notice: Option<&ModChange>, text: &str) -> Value {
+pub(crate) fn context(notice: Option<&ModChange>, text: &str) -> Value {
     json!({
         "signals": signals(text),
         "added": notice.map(|h|jar_names(&h.added)).unwrap_or_default(),
@@ -265,6 +279,10 @@ pub(crate) async fn crash_feedback(
         body["files"] = files;
         body["logConsent"] = json!(true);
     }
+    post_report(url, body, id).await
+}
+
+pub(crate) async fn post_report(url: String, body: Value, id: &str) -> Result<Value, String> {
     let mut builder = reqwest::Client::builder();
     if url.starts_with("http://127.0.0.1:3838/") {
         builder = builder.no_proxy();
@@ -317,6 +335,20 @@ mod tests {
         assert_eq!(body,json!({"summary":{}}));
         attach_name(&mut body,&preview,true);
         assert_eq!(body,json!({"summary":{"nickname":"Demo_123"},"nicknameConsent":true}));
+    }
+    #[test]
+    fn both_hang_samples_survive_the_server_limit_and_are_filtered() {
+        use std::io::{Cursor,Write};
+        let mut zip=zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("java-threads.txt",zip::write::SimpleFileOptions::default()).unwrap();
+        for sample in ["first","second"] {
+            writeln!(zip,"Снимок потоков Java · {sample}\nFull thread dump\nPlayerDemo\n[CHAT] private\n{}", "at game.run()\n".repeat(45000)).unwrap();
+        }
+        let files=share_files(zip.finish().unwrap().into_inner(),vec!["PlayerDemo".into()]).unwrap();
+        let text=files["java-threads.txt"].as_str().unwrap();
+        assert!(text.contains("first") && text.contains("second"));
+        assert!(!text.contains("PlayerDemo") && !text.contains("private"));
+        assert!(text.len()<=1024*1024);
     }
     #[test]
     fn shared_logs_are_filtered_and_names_are_limited() {

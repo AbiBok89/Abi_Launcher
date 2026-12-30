@@ -87,7 +87,9 @@ export interface AbiApi {
   openInstanceFolder(packKey: string, subfolder?: PackSubfolder): Promise<Result<boolean>>
   getLatestCrashReport(packKey: string): Promise<Result<CrashReportView | null>>
   getLastCrashReport(packKey: string): Promise<Result<SmartCrashReport | null>>
-  exportCrashBundle?(packKey: string): Promise<Result<string | null>>
+  hangConsent?(account: string, allow?: boolean): Promise<Result<boolean>>
+  openHangArchives?(): Promise<Result<string>>
+  exportCrashBundle?(packKey: string, hang?: boolean): Promise<Result<string | null>>
   repairPack(packKey: string): Promise<Result<RepairPackResult>>
   listPackContent(packKey: string): Promise<Result<PackContentView>>
   togglePackAddon(

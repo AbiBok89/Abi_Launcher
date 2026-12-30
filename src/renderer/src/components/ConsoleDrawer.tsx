@@ -35,6 +35,8 @@ interface ConsoleDrawerProps {
   onOpenFolder: (packKey: string, subfolder?: PackSubfolder) => void
   onCopyNotice: () => void
   onExportDiagnostics?: () => void
+  onOpenHangs?: () => void
+  onExportHang?: (packKey: string) => Promise<void>
   onExportCrashBundle?: (packKey: string) => void
 }
 
@@ -49,11 +51,14 @@ export function ConsoleDrawer({
   onOpenFolder,
   onCopyNotice,
   onExportDiagnostics,
+  onOpenHangs,
+  onExportHang,
   onExportCrashBundle
 }: ConsoleDrawerProps) {
   const [filter, setFilter] = useState<ScopeFilter>('all')
   const [query, setQuery] = useState('')
   const [autoscroll, setAutoscroll] = useState(true)
+  const [capturing, setCapturing] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -209,6 +214,32 @@ export function ConsoleDrawer({
             </div>
           </div>
 
+          {onOpenHangs && (
+            <div className="flex items-center justify-between gap-3 border-b border-slate-500/20 px-4 py-2 text-xs">
+              <span>Если окно игры долго не отвечает, лаунчер сохраняет диагностику на этом компьютере. Хранятся последние 5 архивов.</span>
+              <button type="button" onClick={onOpenHangs}
+                className="flex shrink-0 items-center gap-2 rounded-lg border border-emerald-500/40 px-3 py-2 font-semibold text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300">
+                <FolderOpen size={15} /> Архивы зависаний
+              </button>
+            </div>
+          )}
+          {onExportHang && packs.filter(pack => pack.status === 'running').map(pack => (
+            <div key={pack.key} className="flex items-center justify-between gap-3 border-b border-emerald-500/25 bg-emerald-500/10 px-4 py-2 text-xs">
+              <div className="min-w-0">
+                <strong className="block truncate">{pack.name} · Игра зависла?</strong>
+                <span>Не закрывайте Minecraft. Дамп потоков Java и логи сохранятся в ZIP только на этом устройстве.</span>
+              </div>
+              <button type="button" disabled={capturing !== null}
+                className="flex shrink-0 items-center gap-2 rounded-lg bg-emerald-400 px-3 py-2 font-semibold text-slate-950 disabled:opacity-60"
+                onClick={async () => {
+                  setCapturing(pack.key)
+                  try { await onExportHang(pack.key) } finally { setCapturing(null) }
+                }}>
+                <Download size={15} />
+                {capturing === pack.key ? 'Снимаем дамп…' : 'Снять дамп потоков'}
+              </button>
+            </div>
+          ))}
           <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 font-mono-tabular text-xs">
             {crashes.length > 0 && (
               <div className="space-y-2">

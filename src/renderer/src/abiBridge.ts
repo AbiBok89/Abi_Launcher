@@ -105,7 +105,9 @@ if (typeof window !== 'undefined' && !window.abi) {
       call('pack_open_folder', { packKey, subfolder: subfolder ?? null }),
     getLatestCrashReport: (packKey) => call('pack_latest_crash_report', { packKey }),
     getLastCrashReport: (packKey) => call('get_last_crash_report', { packKey }),
-    exportCrashBundle: (packKey) => call('pack_export_crash_bundle', { packKey }),
+    hangConsent: (account, allow) => call('hang_consent', { account, allow: allow ?? null }),
+    openHangArchives: () => call('open_hang_archives'),
+    exportCrashBundle: (packKey, hang = false) => call('pack_export_crash_bundle', { packKey, hang }),
     repairPack: (packKey) => call('repair_pack', { packKey }),
     listPackContent: (packKey) => call('pack_list_content', { packKey }),
     togglePackAddon: (packKey, category, fileName) =>

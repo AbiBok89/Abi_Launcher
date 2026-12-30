@@ -10,7 +10,7 @@ use crate::diagnostics::build_diagnostics_report;
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::error::{AppResult, CancelToken, ErrorCode, LauncherError};
 use crate::fsutil::{assert_real_inside, ensure_dir};
-use crate::game_launcher::{find_latest_crash_report, launch_game, YggdrasilLaunchAuth};
+use crate::game_launcher::{launch_game, YggdrasilLaunchAuth};
 use crate::github::parse_repo_input;
 use crate::http::{build_http_client, HostPolicy};
 use crate::java_manager::{discover_java_installations, probe_java_executable};
@@ -75,6 +75,7 @@ pub struct LauncherService {
     catalog: Arc<Mutex<CatalogService>>,
     discord_rpc: DiscordRpcHandle,
     active_ops: Arc<StdMutex<HashMap<String, CancelToken>>>,
+    live_games: Arc<StdMutex<HashMap<String, Arc<crate::live_jvm::LiveJvm>>>>,
     running_packs: Arc<StdMutex<HashSet<String>>>,
     last_crash_reports: Arc<StdMutex<HashMap<String, CrashReportView>>>,
     progress_emitter: Arc<StdMutex<Option<ProgressEmitter>>>,
@@ -107,6 +108,7 @@ impl LauncherService {
             log,
             preview: Arc::default(),
             active_ops: Arc::new(StdMutex::new(HashMap::new())),
+            live_games: Arc::new(StdMutex::new(HashMap::new())),
             running_packs: Arc::new(StdMutex::new(HashSet::new())),
             last_crash_reports: Arc::new(StdMutex::new(HashMap::new())),
             progress_emitter: Arc::new(StdMutex::new(None)),
@@ -1347,13 +1349,18 @@ impl LauncherService {
             auto_join,
             &self.launcher_version,
             yggdrasil_auth,
-            move || {
+            move |jvm| {
+                if let Ok(mut games) = this_start.live_games.lock() {
+                    games.insert(key_start.clone(), jvm.clone());
+                }
                 if let Ok(mut rp) = this_start.running_packs.lock() {
                     rp.insert(key_start.clone());
                 }
                 if let Ok(mut crashes) = this_start.last_crash_reports.lock() {
                     crashes.remove(&key_start);
                 }
+                #[cfg(windows)]
+                tokio::spawn(crate::hang_watch::watch(this_start.clone(), key_start.clone(), jvm, session.uuid.clone()));
                 this_start.discord_rpc.set_playing(pack_name_start);
                 start_view.status = PackStatus::Running;
                 let this2 = this_start.clone();
@@ -1372,7 +1379,14 @@ impl LauncherService {
             move |report| {
                 // Keep the pack locked until the game exits, even after play_pack returns.
                 drop(safe_mods);
-                drop(game_lease);
+                if let Ok(mut games) = this_exit.live_games.lock() {
+                    games.remove(&key_exit);
+                }
+                if let Some(smart) = &report.smart_crash {
+                    if let Ok(mut crashes) = this_exit.last_crash_reports.lock() {
+                        crashes.insert(key_exit.clone(), smart.clone());
+                    }
+                }
                 let any_still_running = if let Ok(mut rp) = this_exit.running_packs.lock() {
                     rp.remove(&key_exit);
                     !rp.is_empty()
@@ -1399,11 +1413,9 @@ impl LauncherService {
                         if let Some(root)=successful_root { let _=crate::vault::mark_success(root).await; }
                     }
                     if let Some(smart) = report.smart_crash {
-                        if let Ok(mut crashes) = this2.last_crash_reports.lock() {
-                            crashes.insert(report.pack_key.clone(), smart.clone());
-                        }
                         this2.emit_crash(smart);
                     }
+                    drop(game_lease);
                     this2.emit_pack_state(&next_view).await;
                     this2.emit_game(GameEvent {
                         pack_key: report.pack_key,
@@ -1463,8 +1475,7 @@ impl LauncherService {
     }
 
     pub async fn get_latest_crash_report(&self, pack_key: &str) -> AppResult<Option<CrashFileReportView>> {
-        let instance_dir = self.instance_dir_for_pack(pack_key).await?;
-        Ok(find_latest_crash_report(&instance_dir, None).await)
+        Ok(self.get_last_crash_report(pack_key).and_then(|report| report.session_file))
     }
 
     pub fn get_last_crash_report(&self, pack_key: &str) -> Option<CrashReportView> {
@@ -1982,6 +1993,17 @@ impl LauncherService {
     }
 
     pub async fn export_crash_bundle_zip(&self, pack_key: &str) -> AppResult<(String, Vec<u8>)> {
+        self.build_game_zip(pack_key, None).await
+    }
+
+    pub async fn export_hang_zip(&self, pack_key: &str) -> AppResult<(String, Vec<u8>)> {
+        let jvm = self.live_games.lock().ok().and_then(|m| m.get(pack_key).cloned())
+            .ok_or_else(|| LauncherError::new(ErrorCode::Java, "Нет активной игры", "Снимите дамп до закрытия Minecraft."))?;
+        let dump = jvm.dump().await?;
+        self.build_game_zip(pack_key, Some(dump)).await
+    }
+
+    pub(crate) async fn build_game_zip(&self, pack_key: &str, threads: Option<String>) -> AppResult<(String, Vec<u8>)> {
         let settings = self.settings_store.load().await?;
         let instance_dir = self.instance_dir_for_pack(pack_key).await?;
         let pack_view = {
@@ -2019,7 +2041,7 @@ impl LauncherService {
 
         let managed = Self::managed_paths_set(&instance_dir).await;
         let javas = discover_java_installations(Path::new(&settings.install_dir)).await;
-        let crash = self.get_last_crash_report(pack_key);
+        let crash = if threads.is_none() { self.get_last_crash_report(pack_key) } else { None };
 
         let bytes = crate::crash_bundle::build_crash_bundle_zip(crate::crash_bundle::CrashBundleInput {
             launcher_version: &self.launcher_version,
@@ -2033,6 +2055,7 @@ impl LauncherService {
             managed_paths: &managed,
             java_list: &javas,
             crash: crash.as_ref(),
+            threads: threads.as_deref(),
             log: &self.log,
         })
         .await?;
@@ -2050,7 +2073,9 @@ impl LauncherService {
         let slug = slug.trim_matches('-');
         let safe_slug = if slug.is_empty() { "pack" } else { slug };
         let stamp = chrono::Utc::now().format("%Y%m%d-%H%M").to_string();
-        let suggested_name = format!("crash-{safe_slug}-{stamp}.zip");
+        let suggested_name = if threads.is_some() {
+            format!("hang-{safe_slug}-{}.zip", chrono::Utc::now().format("%Y%m%d-%H%M%S"))
+        } else {format!("crash-{safe_slug}-{stamp}.zip")};
         Ok((suggested_name, bytes))
     }
 

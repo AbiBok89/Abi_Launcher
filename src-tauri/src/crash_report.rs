@@ -1,10 +1,10 @@
 use crate::log::AppLogger;
 use crate::types::{CrashDiagnosisCategory, CrashReportView};
 use chrono::Utc;
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::path::Path;
 
-const MAX_CRASH_FILE_BYTES: usize = 64 * 1024;
+
+
 const MAX_LATEST_LOG_READ_BYTES: usize = 128 * 1024;
 const LATEST_LOG_TAIL_LINES: usize = 150;
 const EXCERPT_MAX_CHARS: usize = 2400;
@@ -170,54 +170,6 @@ pub fn analyze_crash_text(
     )
 }
 
-/// Находит самый свежий файл `crash-reports/crash-*.txt`, созданный не раньше `min_mtime_secs`.
-pub async fn find_latest_crash_txt(
-    instance_dir: &Path,
-    min_mtime_secs: Option<u64>,
-) -> Option<(PathBuf, String)> {
-    let crash_dir = instance_dir.join("crash-reports");
-    let mut rd = tokio::fs::read_dir(&crash_dir).await.ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
-
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("crash-") || !name.ends_with(".txt") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata().await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(threshold) = min_mtime_secs {
-            if mtime < threshold {
-                continue;
-            }
-        }
-        if best.as_ref().is_none_or(|(best_t, _)| mtime > *best_t) {
-            best = Some((mtime, entry.path()));
-        }
-    }
-
-    let (_, path) = best?;
-    let (bytes,truncated) = crate::fsutil::read_window(&path,MAX_CRASH_FILE_BYTES,false).await?;
-    let text = String::from_utf8_lossy(&bytes);
-    let trimmed = if truncated {
-        let cut: String = text.chars().take(MAX_CRASH_FILE_BYTES).collect();
-        format!("{cut}\n\n... (файл краш-репорта сокращён до 64 КБ)")
-    } else {
-        text.into_owned()
-    };
-    Some((path, trimmed))
-}
-
 /// Читает хвост `logs/latest.log` (до 150 последних строк).
 pub async fn read_latest_log_tail(instance_dir: &Path) -> String {
     let log_path = instance_dir.join("logs").join("latest.log");
@@ -285,11 +237,13 @@ pub async fn build_smart_crash_report(
     pack_name: &str,
     instance_dir: &Path,
     exit_code: Option<i32>,
-    min_mtime_secs: Option<u64>,
+    session_file: Option<crate::types::CrashFileReportView>,
     launch_params: &str,
 ) -> CrashReportView {
     let occurred_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let crash_found = find_latest_crash_txt(instance_dir, min_mtime_secs).await;
+    let crash_found = session_file.as_ref().map(|file| (
+        instance_dir.join("crash-reports").join(&file.file_name), &file.content
+    ));
     let latest_log_tail = read_latest_log_tail(instance_dir).await;
 
     let crash_text_raw = crash_found.as_ref().map(|(_, text)| text.as_str()).unwrap_or("");
@@ -328,6 +282,8 @@ pub async fn build_smart_crash_report(
         crash_file_path,
         excerpt,
         full_report_text,
+        session_file,
+        fatal_log: None,
     }
 }
 

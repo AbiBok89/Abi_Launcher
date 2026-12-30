@@ -242,7 +242,46 @@ export function AllServersView({
   )
 }
 
+function HangConsent({account}: {account: {uuid: string; username: string}}) {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  useEffect(() => {
+    let current = true
+    void window.abi.hangConsent?.(account.uuid).then(res => {
+      if (!current) return
+      if (res.ok) setEnabled(res.value)
+      else setMessage(res.error.message)
+    })
+    return () => { current = false }
+  }, [account.uuid])
+  async function change(allow: boolean) {
+    setBusy(true)
+    const result = await window.abi.hangConsent?.(account.uuid, allow)
+    if (result?.ok) {
+      setEnabled(result.value)
+      setMessage(result.value ? 'Новые зависания будут отправляться автоматически.' : 'Автоотправка отключена. Архивы останутся на компьютере.')
+    } else setMessage(result?.error.message ?? 'Не удалось сохранить настройку.')
+    setBusy(false)
+  }
+  return <section className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0e1521]">
+    <label className="flex items-center gap-3 text-sm font-bold">
+      <input type="checkbox" className="accent-emerald-500" checked={enabled === true}
+        disabled={enabled === null || busy} onChange={event => void change(event.target.checked)} />
+      Автоматически отправлять архивы зависаний · {account.username}
+    </label>
+    <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+      Разрешаю отправлять на abiclub.of.by дампы потоков Java, журналы игры, сведения о системе, модах и сборке.
+      Администраторы проекта смогут скачать ZIP в AbiPublisher и через Telegram. Срок хранения на сервере — до 30 дней.
+      Служба видит IP. Ник не добавляется в сводку. После фильтрации в журналах могут остаться личные данные.
+    </p>
+    <p className="text-xs">Только для этого аккаунта на этом компьютере. Снимите галочку, чтобы остановить отправку новых отчётов.</p>
+    {message && <p className="text-xs" role="status">{message}</p>}
+  </section>
+}
+
 interface GlobalSettingsViewProps {
+  hangAccount?: {uuid: string; username: string}
   appInfo: AppInfo | null
   settings: Settings
   systemTheme: SystemTheme
@@ -272,6 +311,7 @@ interface GlobalSettingsViewProps {
 }
 
 export function GlobalSettingsView({
+  hangAccount,
   appInfo,
   settings,
   systemTheme,
@@ -346,7 +386,7 @@ export function GlobalSettingsView({
   )
   const showDiagnostics = matchesSection(
     'diagnostics',
-    'диагностика журнал логи экспорт отчёт консоль json'
+    'диагностика журнал логи экспорт отчёт консоль json зависания автоотправка архивы'
   )
   const anyVisible =
     showAbout || showAppearance || showNetwork || showMinecraft || showJava || showDiagnostics
@@ -484,7 +524,7 @@ export function GlobalSettingsView({
               Обновление AbiLauncher (GitHub Releases)
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 font-mono-tabular mt-0.5">
-              v{updateState?.currentVersion ?? appInfo?.version ?? '0.8.0'} ·{' '}
+              v{updateState?.currentVersion ?? appInfo?.version ?? '0.8.1'} ·{' '}
               {updateState?.installMode === 'portable'
                 ? 'Portable (.exe)'
                 : updateState?.installMode === 'installer'
@@ -1319,6 +1359,9 @@ export function GlobalSettingsView({
       </section>
       )}
 
+      {showDiagnostics && appInfo?.platform === 'win32' && hangAccount && window.abi.hangConsent && (
+        <HangConsent key={hangAccount.uuid} account={hangAccount} />
+      )}
       {/* Diagnostics */}
       {showDiagnostics && (
       <section className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0e1521] flex flex-wrap items-center justify-between gap-4">

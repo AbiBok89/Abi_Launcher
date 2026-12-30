@@ -7,6 +7,10 @@ pub mod catalog_service;
 mod distribution;
 pub mod commands;
 pub mod crash_report;
+mod session_files;
+mod live_jvm;
+mod hang_watch;
+mod hang_share;
 pub mod diagnostics;
 pub mod discord_rpc;
 pub mod error;
@@ -259,6 +263,8 @@ pub fn run() {
             commands::pack_cancel,
             commands::pack_transfer,
             commands::pack_open_folder,
+            commands::open_hang_archives,
+            hang_share::hang_consent,
             commands::pack_latest_crash_report,
             commands::get_last_crash_report,
             commands::pack_export_crash_bundle,

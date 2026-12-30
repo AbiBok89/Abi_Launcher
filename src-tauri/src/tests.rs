@@ -1067,6 +1067,8 @@ async fn crash_analyzer_categorizes_and_redacts_secrets() {
     tokio::fs::create_dir_all(dir.join("crash-reports")).await.unwrap();
     tokio::fs::create_dir_all(dir.join("logs")).await.unwrap();
 
+    let session=crate::session_files::SessionFiles::begin(&dir).await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     tokio::fs::write(
         dir.join("crash-reports/crash-2026-12-10-client.txt"),
         b"---- Minecraft Crash Report ----\njava.lang.OutOfMemoryError: Java heap space\naccessToken=secret-token-xyz",
@@ -1100,7 +1102,7 @@ async fn crash_analyzer_categorizes_and_redacts_secrets() {
         "TerraFirmaGreg",
         &dir,
         Some(1),
-        None,
+        session.report(&dir,std::time::SystemTime::now(),&logger).await,
         &launch_params,
     )
     .await;
