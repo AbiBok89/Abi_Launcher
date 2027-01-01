@@ -47,4 +47,5 @@ jobs:
         with:
           name: AbiLauncher-macOS-universal
           path: AbiLauncher-macOS-universal.dmg*
+          retention-days: 30
           if-no-files-found: error
