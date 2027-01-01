@@ -1,0 +1,14 @@
+{
+  "app": {
+    "windows": [{
+      "label": "main", "title": "AbiLauncher",
+      "width": 1240, "height": 800, "minWidth": 800, "minHeight": 560,
+      "resizable": true, "decorations": true, "fullscreen": false, "center": true
+    }]
+  },
+  "bundle": {
+    "targets": ["app"],
+    "icon": ["icons/icon.icns"],
+    "macOS": { "minimumSystemVersion": "12.0" }
+  }
+}

@@ -1,0 +1,42 @@
+name: Build macOS universal DMG
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: npm ci --no-audit --no-fund
+      - run: npm run tauri -- build --target universal-apple-darwin --bundles app
+      - name: Verify both architectures and package the test build
+        run: |
+          set -euo pipefail
+          app=src-tauri/target/universal-apple-darwin/release/bundle/macos/AbiLauncher.app
+          bin="$app/Contents/MacOS/AbiLauncher"
+          lipo -verify_arch arm64 x86_64 "$bin"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          mkdir image
+          ditto "$app" image/AbiLauncher.app
+          ln -s /Applications image/Applications
+          dmg=AbiLauncher-macOS-universal.dmg
+          hdiutil create -volname AbiLauncher -srcfolder image -format UDZO -fs HFS+ "$dmg"
+          hdiutil verify "$dmg"
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AbiLauncher-macOS-universal
+          path: AbiLauncher-macOS-universal.dmg*
+          if-no-files-found: error
